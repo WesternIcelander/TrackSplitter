@@ -190,19 +190,24 @@ fn run(cli: Cli) -> Result<(), String> {
             (Vec::new(), None)
         }
         (Some(dir), false) => {
-            match spotify::load_or_create(dir) {
-                Ok(spotify::Status::Created(p)) => println!(
-                    "created {}: fill in clientId and clientSecret from your Spotify app",
-                    p.display()
-                ),
-                Ok(spotify::Status::Empty(p)) if cli.verbose => {
-                    println!("spotify: no credentials in {}", p.display())
+            let creds = match spotify::load_or_create(dir) {
+                Ok(spotify::Status::Created(p)) => {
+                    println!("created {}: fill in clientId and clientSecret from your Spotify app", p.display());
+                    None
                 }
-                Ok(spotify::Status::Ready(_)) if cli.verbose => println!("spotify: credentials found"),
-                Ok(_) => {}
-                Err(e) => eprintln!("warning: {e}"),
-            }
-            let mut fetcher = Fetcher::new(Cache::new(dir.clone()), cli.verbose);
+                Ok(spotify::Status::Empty(p)) => {
+                    if cli.verbose {
+                        println!("spotify: no credentials in {}", p.display());
+                    }
+                    None
+                }
+                Ok(spotify::Status::Ready(c)) => Some(c),
+                Err(e) => {
+                    eprintln!("warning: {e}");
+                    None
+                }
+            };
+            let mut fetcher = Fetcher::new(Cache::new(dir.clone()), cli.verbose, creds);
             let albums = resolve_albums(&cli, &rec.entries, &base, &mut fetcher);
             (albums, Some(fetcher))
         }
@@ -405,41 +410,67 @@ fn resolve_albums(cli: &Cli, entries: &[Entry], base: &Path, fetcher: &mut Fetch
         }
     }
 
-    // Entries recorded without artwork: match by name, in this recording first, then the cache.
+    // Entries recorded without artwork: match by name, in this recording
+    // first, then the cache, then Spotify (exact title, artist and album).
     let mut from_cache: HashMap<String, Option<Rc<AlbumInfo>>> = HashMap::new();
-    let result = entries
-        .iter()
-        .map(|entry| {
-            if let Some(p) = recorded(entry) {
-                let album = by_art.get(&p).cloned().flatten()?;
-                return Some(Resolved { album, by_name: false });
+    let mut result = Vec::with_capacity(entries.len());
+    for entry in entries {
+        if let Some(p) = recorded(entry) {
+            result.push(by_art.get(&p).cloned().flatten().map(|album| Resolved { album, by_name: false }));
+            continue;
+        }
+        let q = query(entry);
+        if q.album.trim().is_empty() {
+            result.push(None); // A name match on the track title alone is too weak.
+            continue;
+        }
+        let alias = lookup::alias(&q);
+        let mut album = by_name.get(&alias).cloned();
+        if album.is_none() && !cli.refresh_lookup {
+            album = from_cache
+                .entry(alias.clone())
+                .or_insert_with(|| {
+                    let a = fetcher.cached_by_name(&q).map(Rc::new);
+                    if let Some(a) = &a {
+                        println!(
+                            "album: {}: cached ({}, {}), matched by name",
+                            album_label(entry),
+                            a.source,
+                            album_summary(a)
+                        );
+                    }
+                    a
+                })
+                .clone();
+        }
+        if album.is_none() && fetcher.has_spotify() {
+            let label = format!("{} - {}", album_label(entry), entry.title.trim());
+            if cli.dry_run {
+                println!("album: {label}: no artwork recorded; would search Spotify by name");
+            } else {
+                println!("album: {label}: no artwork recorded; searching Spotify by name...");
+                match fetcher.lookup_by_name(&q, cli.refresh_lookup) {
+                    Outcome::Found { album: a, cached } => {
+                        println!(
+                            "album: {label}: {} ({}, {})",
+                            if cached { "cached" } else { "found" },
+                            a.source,
+                            album_summary(&a)
+                        );
+                        let a = Rc::new(*a);
+                        by_name.insert(alias.clone(), a.clone());
+                        from_cache.insert(alias, Some(a.clone()));
+                        album = Some(a);
+                    }
+                    Outcome::NotFound { reason } => {
+                        println!("album: {label}: {reason}");
+                        missing += 1;
+                    }
+                }
             }
-            let q = query(entry);
-            if q.album.trim().is_empty() {
-                return None; // A name match on the track title alone is too weak.
-            }
-            let alias = lookup::alias(&q);
-            let album = match by_name.get(&alias) {
-                Some(a) => a.clone(),
-                None => from_cache
-                    .entry(alias)
-                    .or_insert_with(|| {
-                        let a = fetcher.cached_by_name(&q).map(Rc::new);
-                        if let Some(a) = &a {
-                            println!(
-                                "album: {}: cached ({}, {}), matched by name",
-                                album_label(entry),
-                                a.source,
-                                album_summary(a)
-                            );
-                        }
-                        a
-                    })
-                    .clone()?,
-            };
-            Some(Resolved { album, by_name: true })
-        })
-        .collect();
+        }
+        result.push(album.map(|album| Resolved { album, by_name: true }));
+    }
 
     if missing > 0 {
         println!("album: {missing} album(s) not identified; their tracks keep the recorded tags and artwork");

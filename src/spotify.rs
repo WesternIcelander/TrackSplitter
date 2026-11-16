@@ -8,10 +8,17 @@
 //!
 //! The file is created with empty values if it doesn't exist, so it can be
 //! filled in. Spotify lookups are enabled only when both values are set.
+//!
+//! [`Client`] uses the app-only ("client credentials") login, so no user
+//! sign-in is needed.
 
+use crate::cache::{AlbumInfo, TrackInfo};
+use base64::Engine;
 use serde::{Deserialize, Serialize};
+use serde_json::Value;
 use std::io::Write;
 use std::path::{Path, PathBuf};
+use std::time::{Duration, Instant};
 
 pub const FILE_NAME: &str = "spotify-app-token.json";
 
@@ -29,7 +36,6 @@ pub enum Status {
     Created(PathBuf),
     /// The file exists but clientId or clientSecret is empty.
     Empty(PathBuf),
-    #[allow(dead_code)] // Read once the Spotify lookup is added.
     Ready(Credentials),
 }
 
@@ -80,9 +86,236 @@ fn create_template(path: &Path) -> Result<(), String> {
     file.write_all(&json).map_err(err)
 }
 
+/// A track from Spotify search results.
+#[derive(Debug, Clone)]
+pub struct Hit {
+    pub name: String,
+    pub artists: Vec<String>,
+    pub album_id: String,
+    pub album_name: String,
+    pub album_artists: Vec<String>,
+    pub isrc: Option<String>,
+    /// Album cover URLs with their widths, largest first.
+    pub images: Vec<(String, u32)>,
+}
+
+pub struct Client {
+    agent: ureq::Agent,
+    creds: Credentials,
+    token: Option<(String, Instant)>,
+}
+
+/// Longest wait honoured when Spotify asks the client to slow down.
+const MAX_RETRY_AFTER: u64 = 30;
+
+impl Client {
+    pub fn new(agent: ureq::Agent, creds: Credentials) -> Self {
+        Client { agent, creds, token: None }
+    }
+
+    fn token(&mut self) -> Result<String, String> {
+        if let Some((t, expires)) = &self.token {
+            if Instant::now() < *expires {
+                return Ok(t.clone());
+            }
+        }
+        let basic = base64::engine::general_purpose::STANDARD.encode(format!(
+            "{}:{}",
+            self.creds.client_id.trim(),
+            self.creds.client_secret.trim()
+        ));
+        let mut resp = self
+            .agent
+            .post("https://accounts.spotify.com/api/token")
+            .config()
+            .http_status_as_error(false)
+            .build()
+            .header("Authorization", &format!("Basic {basic}"))
+            .send_form([("grant_type", "client_credentials")])
+            .map_err(|e| format!("Spotify login failed: {e}"))?;
+        let status = resp.status().as_u16();
+        let v: Value = resp.body_mut().read_json().map_err(|e| format!("Spotify login failed: {e}"))?;
+        let Some(token) = v["access_token"].as_str() else {
+            let why = v["error_description"].as_str().or(v["error"].as_str()).unwrap_or("no token");
+            return Err(format!(
+                "Spotify login failed ({status}: {why}); check {FILE_NAME}"
+            ));
+        };
+        // Renew a minute early.
+        let ttl = v["expires_in"].as_u64().unwrap_or(3600).saturating_sub(60);
+        self.token = Some((token.to_string(), Instant::now() + Duration::from_secs(ttl)));
+        Ok(token.to_string())
+    }
+
+    /// GET a Web API endpoint. Retries once after a rate limit (429) or an
+    /// expired token (401).
+    fn get(&mut self, url: &str, query: &[(&str, &str)], lang: Option<&str>) -> Result<Value, String> {
+        for attempt in 0..2 {
+            let token = self.token()?;
+            let mut req = self
+                .agent
+                .get(url)
+                .config()
+                .http_status_as_error(false)
+                .build()
+                .header("Authorization", &format!("Bearer {token}"));
+            if let Some(lang) = lang {
+                req = req.header("Accept-Language", lang);
+            }
+            for (k, v) in query {
+                req = req.query(*k, *v);
+            }
+            let mut resp = req.call().map_err(|e| e.to_string())?;
+            match resp.status().as_u16() {
+                200 => return resp.body_mut().read_json::<Value>().map_err(|e| e.to_string()),
+                401 if attempt == 0 => self.token = None,
+                429 if attempt == 0 => {
+                    let wait = resp
+                        .headers()
+                        .get("retry-after")
+                        .and_then(|v| v.to_str().ok())
+                        .and_then(|v| v.trim().parse::<u64>().ok())
+                        .unwrap_or(5);
+                    if wait > MAX_RETRY_AFTER {
+                        return Err(format!("rate limited for {wait}s"));
+                    }
+                    std::thread::sleep(Duration::from_secs(wait));
+                }
+                code => return Err(format!("http status: {code}")),
+            }
+        }
+        Err("request failed after retrying".into())
+    }
+
+    pub fn search(&mut self, query: &str, lang: Option<&str>) -> Result<Vec<Hit>, String> {
+        let v = self.get(
+            "https://api.spotify.com/v1/search",
+            &[("q", query), ("type", "track"), ("limit", "10")],
+            lang,
+        )?;
+        Ok(items(&v["tracks"]["items"])
+            .filter_map(|t| {
+                let a = &t["album"];
+                Some(Hit {
+                    name: s(&t["name"]),
+                    artists: names(&t["artists"]),
+                    album_id: a["id"].as_str()?.to_string(),
+                    album_name: s(&a["name"]),
+                    album_artists: names(&a["artists"]),
+                    isrc: Some(s(&t["external_ids"]["isrc"])).filter(|i| !i.is_empty()),
+                    images: images(&a["images"]),
+                })
+            })
+            .collect())
+    }
+
+    /// Album metadata and full track list. `key`, `source`, `discs`,
+    /// `fingerprint` and `fetched_at` are left for the caller to fill in.
+    pub fn album(&mut self, id: &str, lang: Option<&str>) -> Result<AlbumInfo, String> {
+        let a = self.get(&format!("https://api.spotify.com/v1/albums/{id}"), &[], lang)?;
+        let mut tracks: Vec<TrackInfo> = items(&a["tracks"]["items"]).filter_map(track).collect();
+        let total = a["total_tracks"].as_u64().unwrap_or(0) as usize;
+        while tracks.len() < total {
+            let offset = tracks.len().to_string();
+            let page = self.get(
+                &format!("https://api.spotify.com/v1/albums/{id}/tracks"),
+                &[("limit", "50"), ("offset", &offset)],
+                lang,
+            )?;
+            let before = tracks.len();
+            tracks.extend(items(&page["items"]).filter_map(track));
+            if tracks.len() == before {
+                break;
+            }
+        }
+        let copyrights: Vec<&Value> = items(&a["copyrights"]).collect();
+        let copyright = copyrights
+            .iter()
+            .find(|c| c["type"] == "P")
+            .or(copyrights.first())
+            .map(|c| s(&c["text"]))
+            .filter(|c| !c.is_empty());
+        let mut album = crate::lookup::empty_album();
+        album.id = id.to_string();
+        album.url = Some(format!("https://open.spotify.com/album/{id}"));
+        album.title = s(&a["name"]);
+        album.artist = names(&a["artists"]).join(", ");
+        album.release_date = Some(s(&a["release_date"])).filter(|d| !d.is_empty());
+        album.genre = items(&a["genres"]).next().map(s);
+        album.copyright = copyright;
+        album.label = Some(s(&a["label"])).filter(|l| !l.is_empty());
+        album.barcode = Some(s(&a["external_ids"]["upc"])).filter(|u| !u.is_empty());
+        album.tracks = tracks;
+        Ok(album)
+    }
+}
+
+fn track(t: &Value) -> Option<TrackInfo> {
+    Some(TrackInfo {
+        disc: t["disc_number"].as_u64().filter(|&n| n > 0).unwrap_or(1) as u32,
+        number: t["track_number"].as_u64().filter(|&n| n > 0)? as u32,
+        title: s(&t["name"]),
+        artist: Some(names(&t["artists"]).join(", ")).filter(|a| !a.is_empty()),
+        isrc: None,
+        duration_ms: t["duration_ms"].as_u64(),
+    })
+}
+
+fn items(v: &Value) -> impl Iterator<Item = &Value> {
+    v.as_array().into_iter().flatten()
+}
+
+fn s(v: &Value) -> String {
+    v.as_str().unwrap_or_default().trim().to_string()
+}
+
+fn names(v: &Value) -> Vec<String> {
+    items(v).map(|a| s(&a["name"])).filter(|n| !n.is_empty()).collect()
+}
+
+fn images(v: &Value) -> Vec<(String, u32)> {
+    let mut imgs: Vec<(String, u32)> = items(v)
+        .filter_map(|i| Some((i["url"].as_str()?.to_string(), i["width"].as_u64().unwrap_or(0) as u32)))
+        .collect();
+    imgs.sort_by_key(|i| std::cmp::Reverse(i.1));
+    imgs
+}
+
+/// Languages to request names in, most likely first: the system language,
+/// then English, then Spotify's default. Spotify returns localized names
+/// (e.g. "Sharou" in English, "しゃろう" in Japanese), and the player reports
+/// names in the language of its own interface.
+pub fn languages() -> Vec<Option<String>> {
+    let system = ["LC_ALL", "LC_MESSAGES", "LANG"]
+        .iter()
+        .filter_map(|k| std::env::var(k).ok())
+        .find(|v| !v.is_empty())
+        .and_then(|v| {
+            let lang = v.split(['_', '.', '@', '-']).next()?.to_lowercase();
+            (lang.len() == 2 || lang.len() == 3).then_some(lang)
+        });
+    let mut langs = Vec::new();
+    if let Some(lang) = system.filter(|l| l != "en") {
+        langs.push(Some(lang));
+    }
+    langs.push(Some("en".to_string()));
+    langs.push(None);
+    langs
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn languages_put_english_and_default_last() {
+        let langs = languages();
+        assert_eq!(langs.last(), Some(&None));
+        assert!(langs.contains(&Some("en".to_string())));
+        let mut unique = langs.clone();
+        unique.dedup();
+        assert_eq!(unique.len(), langs.len(), "no duplicates: {langs:?}");
+    }
 
     #[test]
     fn creates_template_then_reads_it() {

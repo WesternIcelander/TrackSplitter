@@ -84,11 +84,18 @@ pub struct LookupRecord {
     /// What was searched for (for people reading the cache).
     pub query: String,
     pub checked_at: u64,
+    /// Whether Spotify was part of the search.
+    #[serde(default)]
+    pub spotify: bool,
 }
 
 impl LookupRecord {
-    pub fn is_fresh_miss(&self) -> bool {
-        self.album.is_none() && now().saturating_sub(self.checked_at) < MISS_TTL_SECS
+    /// A recent miss that is still worth trusting. A miss recorded without
+    /// Spotify is retried once Spotify credentials are available.
+    pub fn is_fresh_miss(&self, spotify_enabled: bool) -> bool {
+        self.album.is_none()
+            && now().saturating_sub(self.checked_at) < MISS_TTL_SECS
+            && (self.spotify || !spotify_enabled)
     }
 }
 
@@ -164,8 +171,13 @@ impl Cache {
         read_json(&self.dir.join("lookups").join(format!("{checksum}.json")))
     }
 
-    pub fn save_lookup(&self, checksum: &str, album: Option<&str>, query: &str) -> Result<(), String> {
-        let rec = LookupRecord { album: album.map(str::to_string), query: query.to_string(), checked_at: now() };
+    pub fn save_lookup(&self, checksum: &str, album: Option<&str>, query: &str, spotify: bool) -> Result<(), String> {
+        let rec = LookupRecord {
+            album: album.map(str::to_string),
+            query: query.to_string(),
+            checked_at: now(),
+            spotify,
+        };
         write_json(&self.dir.join("lookups").join(format!("{checksum}.json")), &rec)
     }
 

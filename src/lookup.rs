@@ -9,6 +9,7 @@
 use crate::cache::{
     checksum, normalize, now, strip_brackets, AlbumInfo, ArtworkInfo, Cache, DiscInfo, TrackInfo,
 };
+use crate::spotify::{self, Credentials, Hit};
 use image::{imageops::FilterType, DynamicImage, ImageFormat};
 use serde_json::Value;
 use std::collections::{BTreeMap, HashSet};
@@ -74,17 +75,20 @@ struct Candidate {
 pub struct Fetcher {
     agent: ureq::Agent,
     cache: Cache,
+    spotify: Option<spotify::Client>,
     last_musicbrainz: Option<Instant>,
     verbose: bool,
 }
 
 impl Fetcher {
-    pub fn new(cache: Cache, verbose: bool) -> Self {
+    pub fn new(cache: Cache, verbose: bool, spotify: Option<Credentials>) -> Self {
         let config = ureq::Agent::config_builder()
             .user_agent(concat!("TrackSplitter/", env!("CARGO_PKG_VERSION"), " (album lookup)"))
             .timeout_global(Some(Duration::from_secs(30)))
             .build();
-        Fetcher { agent: config.into(), cache, last_musicbrainz: None, verbose }
+        let agent: ureq::Agent = config.into();
+        let spotify = spotify.map(|c| spotify::Client::new(agent.clone(), c));
+        Fetcher { agent, cache, spotify, last_musicbrainz: None, verbose }
     }
 
     pub fn cache(&self) -> &Cache {
@@ -105,7 +109,7 @@ impl Fetcher {
             (a.aliases.contains(&alias) || alias_of(&a.artist, &a.title) == alias)
                 && from_hex(&a.fingerprint).is_some_and(|f| distance(&print, &f) <= MATCH_THRESHOLD)
         })?;
-        let _ = self.cache.save_lookup(&sum, Some(&album.key), &alias);
+        let _ = self.cache.save_lookup(&sum, Some(&album.key), &alias, false);
         Some(album)
     }
 
@@ -130,7 +134,7 @@ impl Fetcher {
             if let Some(album) = self.cached(recorded_art, q) {
                 return Outcome::Found { album: Box::new(album), cached: true };
             }
-            if self.cache.lookup(&sum).is_some_and(|r| r.is_fresh_miss()) {
+            if self.cache.lookup(&sum).is_some_and(|r| r.is_fresh_miss(self.spotify.is_some())) {
                 return not_found("no match on a recent run (use --refresh-lookup to search again)");
             }
         }
@@ -221,12 +225,22 @@ impl Fetcher {
             }
         }
 
+        // Spotify last: its names match the player's even when they are
+        // translated, and its cover must match the recorded artwork.
+        if self.spotify.is_some() {
+            match self.spotify_lookup(q, Some(&reference)) {
+                Ok(Some(album)) => return self.save(album, &sum, q),
+                Ok(None) => {}
+                Err(e) => errors.push(format!("Spotify: {e}")),
+            }
+        }
+
         if let Some((cand, album)) = fallback {
             return self.finish(cand, album, &reference, &sum, q);
         }
         if errors.is_empty() {
             // Only remember a miss when every source answered; network errors should retry.
-            let _ = self.cache.save_lookup(&sum, None, &format!("{artist} - {name}"));
+            let _ = self.cache.save_lookup(&sum, None, &format!("{artist} - {name}"), self.spotify.is_some());
             not_found("no matching album found")
         } else {
             not_found(format!("no matching album found ({})", errors.join("; ")))
@@ -258,14 +272,218 @@ impl Fetcher {
             Err(e) => self.log(&format!("{}: full-size cover download failed: {e}", cand.source.name())),
         }
 
+        self.save(album, sum, q)
+    }
+
+    /// Save an identified album to the cache, recorded under `lookup_key`.
+    fn save(&mut self, mut album: AlbumInfo, lookup_key: &str, q: &Query) -> Outcome {
         album.aliases.push(alias(q));
         if let Err(e) = self.cache.save_album(&mut album) {
             eprintln!("warning: {e}");
         }
-        if let Err(e) = self.cache.save_lookup(sum, Some(&album.key), &alias(q)) {
+        if let Err(e) = self.cache.save_lookup(lookup_key, Some(&album.key), &alias(q), self.spotify.is_some()) {
             eprintln!("warning: {e}");
         }
         Outcome::Found { album: Box::new(album), cached: false }
+    }
+
+    pub fn has_spotify(&self) -> bool {
+        self.spotify.is_some()
+    }
+
+    /// Identify the album of an entry recorded without artwork, by searching
+    /// Spotify for a track whose title, artist and album all match exactly.
+    pub fn lookup_by_name(&mut self, q: &Query, refresh: bool) -> Outcome {
+        if self.spotify.is_none() {
+            return not_found("no artwork recorded; add Spotify credentials to match it by name");
+        }
+        if q.album.trim().is_empty() || q.title.trim().is_empty() {
+            return not_found("no artwork recorded, and no album and title to match by name");
+        }
+        let key = format!("name-{}", checksum(format!("{}|{}", alias(q), normalize(q.title)).as_bytes()));
+        if !refresh && self.cache.lookup(&key).is_some_and(|r| r.is_fresh_miss(true)) {
+            return not_found("not found on Spotify on a recent run (use --refresh-lookup to search again)");
+        }
+        match self.spotify_lookup(q, None) {
+            Ok(Some(album)) => self.save(album, &key, q),
+            Ok(None) => {
+                let _ = self.cache.save_lookup(&key, None, &format!("{} - {}", alias(q), q.title), true);
+                not_found("no exact match on Spotify")
+            }
+            Err(e) => not_found(format!("Spotify: {e}")),
+        }
+    }
+
+    fn spotify_lookup(&mut self, q: &Query, reference: Option<&DynamicImage>) -> Result<Option<AlbumInfo>, String> {
+        let Some(mut client) = self.spotify.take() else { return Ok(None) };
+        let result = self.spotify_lookup_with(&mut client, q, reference);
+        self.spotify = Some(client);
+        result
+    }
+
+    /// Search Spotify for the entry's track. With `reference`, accept an album
+    /// whose cover matches it; without, require the title, an artist and the
+    /// album name to match exactly. Names are compared in each language from
+    /// [`spotify::languages`], since Spotify localizes them.
+    fn spotify_lookup_with(
+        &mut self,
+        client: &mut spotify::Client,
+        q: &Query,
+        reference: Option<&DynamicImage>,
+    ) -> Result<Option<AlbumInfo>, String> {
+        let title = q.title.trim();
+        if title.is_empty() {
+            return Ok(None);
+        }
+        let artist = q.artist.trim();
+        let mut queries = vec![format!("track:{title} artist:{artist}"), format!("{title} {artist}")];
+        if artist.is_empty() {
+            queries = vec![title.to_string()];
+        }
+        let ref_print = reference.map(fingerprint);
+        let mut checked = HashSet::new();
+
+        for lang in spotify::languages() {
+            for query in &queries {
+                let hits = client.search(query, lang.as_deref())?;
+                for hit in hits {
+                    if normalize(&hit.name) != normalize(title) {
+                        continue;
+                    }
+                    if !checked.insert(hit.album_id.clone()) {
+                        continue;
+                    }
+                    let label = format!("Spotify: {} - {}", hit.artists.join(", "), hit.album_name);
+                    match &ref_print {
+                        Some(rp) => {
+                            // Smallest image that's still big enough to compare.
+                            let Some((url, _)) =
+                                hit.images.iter().rev().find(|(_, w)| *w >= 64).or(hit.images.first())
+                            else {
+                                continue;
+                            };
+                            let thumb = match self.download_image(url) {
+                                Ok((img, ..)) => img,
+                                Err(e) => {
+                                    self.log(&format!("{label}: cover failed: {e}"));
+                                    continue;
+                                }
+                            };
+                            let dist = distance(rp, &fingerprint(&thumb));
+                            self.log(&format!("{label}: cover difference {dist:.3}"));
+                            if dist > MATCH_THRESHOLD {
+                                continue;
+                            }
+                        }
+                        None => {
+                            let ok = artist_matches(&hit, q) && normalize(&hit.album_name) == normalize(q.album);
+                            self.log(&format!("{label}: {}", if ok { "names match" } else { "names differ" }));
+                            if !ok {
+                                continue;
+                            }
+                        }
+                    }
+
+                    let mut album = client.album(&hit.album_id, lang.as_deref())?;
+                    album.key = format!("spotify-{}", album.id);
+                    album.source = "Spotify".into();
+                    album.fetched_at = now();
+                    album.discs = discs_from_tracks(&album.tracks);
+                    if let Some(isrc) = &hit.isrc {
+                        let want = normalize(title);
+                        if let Some(t) = album.tracks.iter_mut().find(|t| normalize(&t.title) == want) {
+                            t.isrc = Some(isrc.clone());
+                        }
+                    }
+                    self.spotify_artwork(&mut album, &hit, reference);
+                    return Ok(Some(album));
+                }
+            }
+        }
+        Ok(None)
+    }
+
+    /// Set the album's fingerprint and artwork: the largest matching cover from
+    /// iTunes or Deezer, else Spotify's own (640px).
+    fn spotify_artwork(&mut self, album: &mut AlbumInfo, hit: &Hit, reference: Option<&DynamicImage>) {
+        let Some((url, _)) = hit.images.first() else {
+            if let Some(r) = reference {
+                album.fingerprint = to_hex(&fingerprint(r));
+            }
+            return;
+        };
+        let (cover, bytes, format) = match self.download_image(url) {
+            Ok(c) => c,
+            Err(e) => {
+                self.log(&format!("Spotify: cover download failed: {e}"));
+                if let Some(r) = reference {
+                    album.fingerprint = to_hex(&fingerprint(r));
+                }
+                return;
+            }
+        };
+        album.fingerprint = to_hex(&fingerprint(reference.unwrap_or(&cover)));
+        let (img, bytes, format, from) = match self.larger_cover(&cover, album, hit.isrc.as_deref()) {
+            Some((img, bytes, format, from)) => (img, bytes, format, from),
+            None => (cover, bytes, format, "Spotify"),
+        };
+        if reference.is_some_and(|r| img.width() <= r.width()) {
+            return; // Not larger than what was recorded.
+        }
+        self.log(&format!("{from}: using {}x{} cover", img.width(), img.height()));
+        let ext = if format == ImageFormat::Png { "png" } else { "jpg" };
+        match self.cache.save_artwork(&album.key, ext, &bytes) {
+            Ok(file) => album.artwork = Some(ArtworkInfo { file, width: img.width(), height: img.height() }),
+            Err(e) => eprintln!("warning: {e}"),
+        }
+    }
+
+    /// Find a cover larger than `cover` that looks the same: on iTunes by name,
+    /// then on Deezer by ISRC.
+    fn larger_cover(
+        &mut self,
+        cover: &DynamicImage,
+        album: &AlbumInfo,
+        isrc: Option<&str>,
+    ) -> Option<(DynamicImage, Vec<u8>, ImageFormat, &'static str)> {
+        let print = fingerprint(cover);
+        let mut urls: Vec<(String, String, &'static str)> = Vec::new();
+        let clean = strip_brackets(&album.title);
+        let mut queries = vec![format!("{} {}", album.artist, album.title), format!("{} {clean}", album.artist)];
+        queries.dedup();
+        for query in &queries {
+            if let Ok(mut c) = self.search_itunes(query) {
+                c.sort_by(|a, b| {
+                    name_score(b, &album.artist, &album.title, &clean)
+                        .total_cmp(&name_score(a, &album.artist, &album.title, &clean))
+                });
+                urls.extend(c.into_iter().take(CANDIDATES_PER_QUERY).map(|c| (c.thumb_url, c.full_url, "iTunes")));
+            }
+        }
+        if let Some(isrc) = isrc {
+            if let Ok(t) = self.get_json(&format!("https://api.deezer.com/track/isrc:{isrc}"), &[]) {
+                if let (Some(thumb), Some(full)) =
+                    (t["album"]["cover_medium"].as_str(), t["album"]["cover_xl"].as_str())
+                {
+                    urls.push((thumb.to_string(), full.to_string(), "Deezer"));
+                }
+            }
+        }
+        let mut seen = HashSet::new();
+        for (thumb, full, from) in urls {
+            if !seen.insert(full.clone()) {
+                continue;
+            }
+            let Ok((t, ..)) = self.download_image(&thumb) else { continue };
+            if distance(&print, &fingerprint(&t)) > MATCH_THRESHOLD {
+                continue;
+            }
+            let Ok((img, bytes, format)) = self.download_image(&full) else { continue };
+            if img.width() > cover.width() && distance(&print, &fingerprint(&img)) <= MATCH_THRESHOLD {
+                return Some((img, bytes, format, from));
+            }
+        }
+        None
     }
 
     fn log(&self, msg: &str) {
@@ -536,6 +754,11 @@ impl Fetcher {
     }
 }
 
+/// An AlbumInfo with every field empty.
+pub fn empty_album() -> AlbumInfo {
+    AlbumInfo::empty()
+}
+
 impl AlbumInfo {
     fn empty() -> Self {
         AlbumInfo {
@@ -614,6 +837,19 @@ fn pick_artist<'a>(q: &Query<'a>) -> &'a str {
     }
 }
 
+/// Whether one of the hit's artists (or all of them together) is the entry's
+/// artist or album artist.
+fn artist_matches(hit: &Hit, q: &Query) -> bool {
+    let want: Vec<String> = [q.artist, q.album_artist]
+        .iter()
+        .map(|a| normalize(a))
+        .filter(|a| !a.is_empty())
+        .collect();
+    let mut have: Vec<String> = hit.artists.iter().chain(&hit.album_artists).map(|a| normalize(a)).collect();
+    have.push(normalize(&hit.artists.join(", ")));
+    want.iter().any(|w| have.contains(w))
+}
+
 fn alias_of(artist: &str, album: &str) -> String {
     format!("{}|{}", normalize(artist), normalize(album))
 }
@@ -687,10 +923,60 @@ mod tests {
     }
 
     #[test]
+    fn artist_matching() {
+        let hit = Hit {
+            name: "T".into(),
+            artists: vec!["Cherry Brown".into(), "Nanahira".into()],
+            album_id: "1".into(),
+            album_name: "A".into(),
+            album_artists: vec!["Cherry Brown".into()],
+            isrc: None,
+            images: vec![],
+        };
+        let q = |artist, album_artist| Query { artist, album_artist, album: "A", title: "T", duration: None };
+        assert!(artist_matches(&hit, &q("Cherry Brown, Nanahira", "")));
+        assert!(artist_matches(&hit, &q("Nanahira", "")));
+        assert!(artist_matches(&hit, &q("Someone", "Cherry Brown")));
+        assert!(!artist_matches(&hit, &q("Someone Else", "Various Artists")));
+    }
+
+    #[test]
     fn hex_round_trip() {
         let b = vec![0, 15, 16, 255];
         assert_eq!(from_hex(&to_hex(&b)).unwrap(), b);
         assert!(from_hex("zz").is_none());
+    }
+
+    /// Live check of Spotify with recorded artwork as the proof. Needs Spotify
+    /// credentials in the default cache and TRACKSPLITTER_TEST_ART pointing at
+    /// the recorded artwork of "Sharou - Lo-fi shojo wa kyomo nebusoku".
+    #[test]
+    #[ignore = "needs network and Spotify credentials"]
+    fn live_spotify_with_artwork() {
+        let Ok(art) = std::env::var("TRACKSPLITTER_TEST_ART") else { return };
+        let Some(Ok(spotify::Status::Ready(creds))) = Cache::default_dir().map(|d| spotify::load_or_create(&d))
+        else {
+            return;
+        };
+        let dir = std::env::temp_dir().join(format!("tracksplitter-test-sp-{}", std::process::id()));
+        let mut f = Fetcher::new(Cache::new(dir.clone()), true, Some(creds));
+        let reference = image::open(&art).unwrap();
+        let q = Query {
+            artist: "Sharou",
+            album_artist: "Sharou",
+            album: "Lo-fi shojo wa kyomo nebusoku",
+            title: "Lo-fi shojo wa kyomo nebusoku",
+            duration: None,
+        };
+        let album = f.spotify_lookup(&q, Some(&reference)).unwrap().expect("no match");
+        println!("{} {} - {}: {:?}", album.key, album.artist, album.title, album.artwork);
+        assert!(album.find_track(q.title, None).is_some());
+        assert!(album.artwork.is_some_and(|a| a.width > reference.width()));
+
+        // A different track's artwork must not match.
+        let wrong = DynamicImage::new_rgb8(300, 300);
+        assert!(f.spotify_lookup(&q, Some(&wrong)).unwrap().is_none());
+        let _ = std::fs::remove_dir_all(dir);
     }
 
     /// Live check of each source's search and album details: `cargo test -- --ignored`
@@ -698,7 +984,7 @@ mod tests {
     #[ignore = "needs network"]
     fn live_sources() {
         let dir = std::env::temp_dir().join(format!("tracksplitter-test-{}", std::process::id()));
-        let mut f = Fetcher::new(Cache::new(dir), true);
+        let mut f = Fetcher::new(Cache::new(dir), true, None);
         let searches = [
             f.search_itunes("Alec Holowka Night in the Woods"),
             f.search_deezer("Alec Holowka Night in the Woods"),

@@ -73,7 +73,28 @@ in the same recording or in the cache. These tracks are marked
 `no artwork recorded` in the output, and `album matched by name` when an
 album was found.
 
-The only data sent to these services is the artist and album name.
+### Spotify
+
+With Spotify app credentials (see [Cache](#cache)), Spotify is searched too:
+
+- for a track with artwork that iTunes, Deezer and MusicBrainz couldn't
+  identify, for example because the player reported translated names. The
+  album is accepted only if its cover matches the recorded artwork.
+- for a track recorded without artwork that can't be matched by name to
+  another track. The title, an artist and the album name must all match
+  exactly.
+
+Spotify returns names in the requested language ("Sharou" in English,
+"しゃろう" in Japanese), and players report names in the language of their
+interface. TrackSplitter compares names in your system language, then English,
+then Spotify's default.
+
+Spotify covers are at most 640×640, so a larger matching cover is looked for on
+iTunes (by name) and Deezer (by ISRC). Spotify doesn't provide genres or
+labels to apps like this one, and gives an ISRC only for the matched track.
+
+The only data sent to these services is the artist and album name, plus the
+track title for Spotify.
 
 ## Cache
 
@@ -103,8 +124,10 @@ values the first time TrackSplitter runs with lookup enabled:
 ```
 
 Fill in the Client ID and Client Secret of an app created at
-https://developer.spotify.com/dashboard. The file is never overwritten, and on
-macOS and Linux it's readable only by you.
+https://developer.spotify.com/dashboard (choose the Web API; the redirect URI
+isn't used). The file is never overwritten, and on macOS and Linux it's
+readable only by you. Albums that weren't found before Spotify was set up are
+searched again.
 
 Albums that couldn't be identified aren't searched again for 30 days unless you
 pass `--refresh-lookup`. Delete the directory to clear the cache.

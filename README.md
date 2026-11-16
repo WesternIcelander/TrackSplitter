@@ -50,7 +50,10 @@ TrackSplitter also identifies each album online and adds what it finds:
 
 - track number and the number of tracks on the disc (`22/62`)
 - disc number and disc count, only when the album has more than one disc
-- release date, genre, copyright, label and ISRC, when the source has them
+- release date, genre, copyright, label, barcode and ISRC, when the source has
+  them. In .m4a files, ISRC, label and barcode are stored as
+  `----:com.apple.iTunes:ISRC`, `LABEL` and `BARCODE`, the convention used by
+  iTunes, MusicBrainz Picard, foobar2000 and Mp3tag.
 - album artist, if the player didn't supply one
 - the full-size cover in place of the recorded artwork
 

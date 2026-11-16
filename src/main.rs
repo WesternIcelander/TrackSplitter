@@ -5,6 +5,7 @@
 mod artwork;
 mod cache;
 mod lookup;
+mod m4a;
 mod spotify;
 
 use clap::{Parser, ValueEnum};
@@ -281,6 +282,11 @@ fn run(cli: Cli) -> Result<(), String> {
         };
 
         let tags = if cli.format.supports_tags() { build_tags(entry, album, track) } else { Vec::new() };
+        // ffmpeg drops ISRC, label and barcode from .m4a; they're added afterwards.
+        let (tags, freeform) = match cli.format {
+            Format::M4a => m4a::split_tags(tags),
+            _ => (tags, Vec::new()),
+        };
         let args = ffmpeg_args(&cli, &video, start, duration, &tags, artwork.as_deref(), &out_path);
         let mut notes = Vec::new();
         match (album, track) {
@@ -312,6 +318,10 @@ fn run(cli: Cli) -> Result<(), String> {
         );
         if cli.dry_run {
             println!("     {} {}", cli.ffmpeg.display(), shell_join(&args));
+            if !freeform.is_empty() {
+                let list: Vec<String> = freeform.iter().map(|(k, v)| format!("{k}={v}")).collect();
+                println!("     then add to the .m4a: {}", list.join(", "));
+            }
             continue;
         }
 
@@ -323,6 +333,10 @@ fn run(cli: Cli) -> Result<(), String> {
         if !status.success() {
             eprintln!("[{num}] ffmpeg failed ({status})");
             failures += 1;
+        } else if !freeform.is_empty() {
+            if let Err(e) = m4a::write_freeform(&out_path, &freeform) {
+                eprintln!("[{num}] warning: {e}");
+            }
         }
     }
 
@@ -531,6 +545,7 @@ fn build_tags(entry: &Entry, album: Option<&AlbumInfo>, track: Option<&TrackInfo
     add("genre", a.genre.as_deref());
     add("copyright", a.copyright.as_deref());
     add("publisher", a.label.as_deref());
+    add("barcode", a.barcode.as_deref());
     tags
 }
 

@@ -18,6 +18,7 @@
 use crate::artwork::Scaler;
 use crate::cache::{checksum, AlbumInfo, Cache};
 use crate::lookup::{self, Fetcher, Outcome, Query};
+use crate::silence;
 use crate::{build_tags, make_fetcher, Common, Entry, Matched, Report};
 use lofty::config::{ParseOptions, WriteOptions};
 use lofty::file::{AudioFile, TaggedFileExt};
@@ -57,8 +58,8 @@ pub struct RepairArgs {
     #[arg(long)]
     keep_purchase_info: bool,
 
-    /// Don't decode each file's audio to check it isn't damaged. Files with
-    /// purchase info to remove are still checked.
+    /// Don't decode each file's audio to check it isn't damaged and has no
+    /// dropouts. Files with purchase info to remove are still checked.
     #[arg(long)]
     no_decode_check: bool,
 
@@ -187,7 +188,12 @@ pub fn run(args: RepairArgs) -> Result<(), String> {
         // None: not checked; Some(None): ffmpeg couldn't be run.
         let mut decoded: Option<Option<Result<(), String>>> = None;
         if !args.no_decode_check && !ffmpeg_missing {
-            let d = audio_decodes(&args.ffmpeg, src);
+            let d = silence::decode(&args.ffmpeg, src).map(|d| {
+                if !d.dropouts.is_empty() {
+                    attention.push(crate::dropout_message(&d.dropouts));
+                }
+                decode_result(&d)
+            });
             match &d {
                 Some(Err(e)) => attention.push(format!(
                     "the audio couldn't be decoded ({e}): the file may be damaged or copy-protected, and may not play \
@@ -271,7 +277,7 @@ pub fn run(args: RepairArgs) -> Result<(), String> {
             let d = match decoded.take() {
                 Some(d) => d,
                 None if ffmpeg_missing => None,
-                None => audio_decodes(&args.ffmpeg, src),
+                None => silence::decode(&args.ffmpeg, src).map(|d| decode_result(&d)),
             };
             match d {
                 Some(Ok(())) => {}
@@ -609,22 +615,13 @@ fn walk(dir: &Path, out: &mut Vec<PathBuf>) -> std::io::Result<()> {
     Ok(())
 }
 
-/// Whether ffmpeg decodes all of the audio without errors; the error
-/// otherwise. None if ffmpeg can't be run.
-fn audio_decodes(ffmpeg: &Path, path: &Path) -> Option<Result<(), String>> {
-    let out = std::process::Command::new(ffmpeg)
-        .args(["-nostdin", "-v", "error", "-i"])
-        .arg(path)
-        .args(["-map", "0:a:0", "-f", "null", "-"])
-        .stdin(std::process::Stdio::null())
-        .output()
-        .ok()?;
-    let stderr = String::from_utf8_lossy(&out.stderr);
-    let lines: Vec<&str> = stderr.lines().map(str::trim).filter(|l| !l.is_empty()).collect();
-    if out.status.success() && lines.is_empty() {
-        return Some(Ok(()));
+/// Ok if the audio decoded without errors, otherwise a short description.
+fn decode_result(d: &silence::Decoded) -> Result<(), String> {
+    if d.clean() {
+        return Ok(());
     }
-    Some(Err(decode_error(&lines)))
+    let lines: Vec<&str> = d.errors.iter().map(String::as_str).collect();
+    Err(decode_error(&lines))
 }
 
 /// A short description of ffmpeg's decode errors: the first message without

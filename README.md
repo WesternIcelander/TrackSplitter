@@ -40,6 +40,7 @@ paths in the JSON are read relative to the JSON file.
 | `-v, --verbose` | Show each album candidate that was checked |
 | `-y, --overwrite` | Overwrite existing files (by default they are skipped) |
 | `-n, --dry-run` | Print the ffmpeg commands without running them |
+| `--no-dropout-check` | Don't check finished tracks for dropouts (see [Dropouts](#dropouts)) |
 | `--ffmpeg <PATH>` | ffmpeg executable to use |
 
 ## Repairing existing files
@@ -62,8 +63,9 @@ tracksplitter repair <files or folders...> --in-place
 - `-n` shows what would change without writing anything.
 - `--no-lookup` uses only what's already in the cache, without going online.
 - Each file's audio is decoded with ffmpeg to check it isn't damaged or
-  copy-protected; files that fail are flagged in the summary with ffmpeg's
-  error. `--no-decode-check` skips this, which is faster for large folders.
+  copy-protected, and has no [dropouts](#dropouts). Files that fail are
+  flagged in the summary with ffmpeg's error. `--no-decode-check` skips this,
+  which is faster for large folders.
 
 Each file's album is identified from, in order: the cache (by embedded
 cover, then by name), Apple's album or track ID (stored in files from the
@@ -140,7 +142,24 @@ one. WAV files get no tags.
 Every run ends with a summary that repeats anything worth checking, so it
 isn't lost in the scroll: tracks that failed, tracks recorded without artwork,
 albums matched by name, albums that weren't identified, tracks not found on
-their album's track list, and other warnings.
+their album's track list, dropouts, and other warnings.
+
+## Dropouts
+
+A recording can lose bits of audio, for example when the player or OBS skips
+a buffer. Each finished track is decoded and checked for these, and every one
+is listed with its position:
+
+```
+the audio drops out at 1:33.22 (68 ms); the recording may have lost audio there
+```
+
+A dropout is at least 20 ms of exact digital silence with loud audio within
+10 ms on both sides. Silence in music almost always fades out first or still
+carries a little noise, so it isn't reported, and neither is silence in the
+first or last second of a track. Hard stops in electronic music can still look
+like dropouts, so listen to check. Dropouts are in the recording itself, so
+splitting again won't fix them.
 
 ## How albums are identified
 

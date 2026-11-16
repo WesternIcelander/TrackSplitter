@@ -23,6 +23,7 @@ mod cache;
 mod lookup;
 mod m4a;
 mod repair;
+mod silence;
 mod spotify;
 
 use clap::{Parser, ValueEnum};
@@ -134,6 +135,11 @@ struct SplitArgs {
     #[arg(long, default_value_t = 0.0)]
     min_duration: f64,
 
+    /// Don't check each finished track for dropouts (moments where the
+    /// recording lost its audio)
+    #[arg(long)]
+    no_dropout_check: bool,
+
     /// ffmpeg executable to use
     #[arg(long, default_value = "ffmpeg")]
     ffmpeg: PathBuf,
@@ -206,6 +212,14 @@ fn main() -> ExitCode {
             ExitCode::FAILURE
         }
     }
+}
+
+/// "the audio drops out at 1:33.22 (69 ms)", for the summary.
+pub(crate) fn dropout_message(gaps: &[silence::Gap]) -> String {
+    format!(
+        "the audio drops out at {}; the recording may have lost audio there",
+        silence::describe(gaps)
+    )
 }
 
 fn run(cli: SplitArgs) -> Result<(), String> {
@@ -389,6 +403,15 @@ fn run(cli: SplitArgs) -> Result<(), String> {
             if let Err(e) = m4a::write_freeform(&out_path, &freeform) {
                 err!("[{num}] warning: {e}");
                 attention.push(format!("{e}; ISRC/label/barcode not saved"));
+            }
+        }
+        if !cli.no_dropout_check {
+            if let Some(d) = silence::decode(&cli.ffmpeg, &out_path) {
+                if !d.dropouts.is_empty() {
+                    let msg = dropout_message(&d.dropouts);
+                    out!("     {msg}");
+                    attention.push(msg);
+                }
             }
         }
         report.attend(num, &label, attention);

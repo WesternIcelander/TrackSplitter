@@ -92,6 +92,20 @@ Once an album is cached, any other track from it, in any recording, is tagged
 without going online. That includes the same album captured from a different
 player: it's matched by name and checked against the cached cover.
 
+The cache directory also holds `spotify-app-token.json`, created with empty
+values the first time TrackSplitter runs with lookup enabled:
+
+```json
+{
+  "clientId": "",
+  "clientSecret": ""
+}
+```
+
+Fill in the Client ID and Client Secret of an app created at
+https://developer.spotify.com/dashboard. The file is never overwritten, and on
+macOS and Linux it's readable only by you.
+
 Albums that couldn't be identified aren't searched again for 30 days unless you
 pass `--refresh-lookup`. Delete the directory to clear the cache.
 

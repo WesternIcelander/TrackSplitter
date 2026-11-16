@@ -5,6 +5,7 @@
 mod artwork;
 mod cache;
 mod lookup;
+mod spotify;
 
 use clap::{Parser, ValueEnum};
 use serde::Deserialize;
@@ -189,6 +190,18 @@ fn run(cli: Cli) -> Result<(), String> {
             (Vec::new(), None)
         }
         (Some(dir), false) => {
+            match spotify::load_or_create(dir) {
+                Ok(spotify::Status::Created(p)) => println!(
+                    "created {}: fill in clientId and clientSecret from your Spotify app",
+                    p.display()
+                ),
+                Ok(spotify::Status::Empty(p)) if cli.verbose => {
+                    println!("spotify: no credentials in {}", p.display())
+                }
+                Ok(spotify::Status::Ready(_)) if cli.verbose => println!("spotify: credentials found"),
+                Ok(_) => {}
+                Err(e) => eprintln!("warning: {e}"),
+            }
             let mut fetcher = Fetcher::new(Cache::new(dir.clone()), cli.verbose);
             let albums = resolve_albums(&cli, &rec.entries, &base, &mut fetcher);
             (albums, Some(fetcher))

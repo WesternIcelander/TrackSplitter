@@ -244,7 +244,8 @@ pub fn run(args: RepairArgs) -> Result<(), String> {
                 Some(false) => {
                     strip = false;
                     attention.push(
-                        "the audio couldn't be decoded, so it may be copy-protected; its purchase info was left in place"
+                        "the audio couldn't be decoded: the file may be damaged or still encrypted, and may not play \
+                         anywhere; its purchase info was left in place"
                             .into(),
                     );
                 }

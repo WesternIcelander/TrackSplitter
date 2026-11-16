@@ -876,4 +876,37 @@ mod tests {
         }
         std::fs::remove_dir_all(&dir).unwrap();
     }
+
+    /// Old iTunes Plus purchases carry the buyer's email in an apID tag and
+    /// the account name in ownr. Needs ffmpeg on the PATH; skipped otherwise.
+    #[test]
+    fn removes_apple_id_email_and_name_tags() {
+        let dir = std::env::temp_dir().join(format!("tracksplitter-apid-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("p.m4a");
+        if !ffmpeg(&["-c:a", "aac", "-metadata", "title=Song", "-metadata", "artist=Band"], &path) {
+            eprintln!("ffmpeg not available; skipping");
+            return;
+        }
+        let mut t = mp4ameta::Tag::read_from_path(&path).unwrap();
+        t.set_data(mp4ameta::Fourcc(*b"apID"), mp4ameta::Data::Utf8("buyer@example.com".into()));
+        t.set_data(mp4ameta::Fourcc(*b"ownr"), mp4ameta::Data::Utf8("Jane Buyer".into()));
+        t.set_data(mp4ameta::Fourcc(*b"cnID"), mp4ameta::Data::BeSigned(426878348u32.to_be_bytes().to_vec()));
+        t.write_to_path(&path).unwrap();
+
+        let before = read_info(&path, "m4a").unwrap();
+        assert_eq!(before.purchase_tags, vec!["apID", "ownr"]);
+
+        write_tags(&path, "m4a", &[], None, &before.purchase_tags).unwrap();
+
+        let after = read_info(&path, "m4a").unwrap();
+        assert!(after.purchase_tags.is_empty());
+        let bytes = std::fs::read(&path).unwrap();
+        assert!(!bytes.windows(17).any(|w| w == b"buyer@example.com"), "email is gone from the file");
+        assert!(!bytes.windows(10).any(|w| w == b"Jane Buyer"), "name is gone from the file");
+        assert_eq!(after.apple_track_id, Some(426878348), "Apple's track ID is kept");
+        assert_eq!((after.title.as_str(), after.artist.as_str()), ("Song", "Band"));
+        assert!(decodes(&path));
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
 }

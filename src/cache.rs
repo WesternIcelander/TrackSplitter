@@ -1,6 +1,7 @@
 //! On-disk cache of album lookups, shared by all recordings.
 //!
-//! Layout (under `~/.cache/tracksplitter`, or `%USERPROFILE%\.cache\tracksplitter`):
+//! Layout (under `$TRACKSPLITTER_DIR` if set, else `~/.cache/tracksplitter`,
+//! or `%USERPROFILE%\.cache\tracksplitter` on Windows):
 //!
 //! ```text
 //! albums/<source>-<id>.json   full album metadata, including every track
@@ -155,15 +156,10 @@ impl Cache {
         Cache { dir }
     }
 
-    /// `~/.cache/tracksplitter` (macOS/Linux) or `%USERPROFILE%\.cache\tracksplitter` (Windows).
+    /// `$TRACKSPLITTER_DIR` if set; otherwise `~/.cache/tracksplitter`
+    /// (macOS/Linux) or `%USERPROFILE%\.cache\tracksplitter` (Windows).
     pub fn default_dir() -> Option<PathBuf> {
-        let home = if cfg!(windows) {
-            std::env::var_os("USERPROFILE")
-        } else {
-            std::env::var_os("HOME")
-        };
-        home.filter(|h| !h.is_empty())
-            .map(|h| PathBuf::from(h).join(".cache").join("tracksplitter"))
+        dir_from_env(|k| std::env::var_os(k))
     }
 
     pub fn dir(&self) -> &Path {
@@ -221,6 +217,18 @@ impl Cache {
         write_atomic(&self.dir.join("artwork").join(&file), bytes)?;
         Ok(file)
     }
+}
+
+/// Environment variable that sets where TrackSplitter keeps its files.
+pub const DIR_VAR: &str = "TRACKSPLITTER_DIR";
+
+fn dir_from_env(get: impl Fn(&str) -> Option<std::ffi::OsString>) -> Option<PathBuf> {
+    let set = |k: &str| get(k).filter(|v| !v.is_empty());
+    if let Some(dir) = set(DIR_VAR) {
+        return Some(PathBuf::from(dir));
+    }
+    let home = if cfg!(windows) { set("USERPROFILE") } else { set("HOME") };
+    home.map(|h| PathBuf::from(h).join(".cache").join("tracksplitter"))
 }
 
 pub fn now() -> u64 {
@@ -339,6 +347,23 @@ mod tests {
         let a = album(&[(1, 1, "Theme", Some(60_000)), (2, 1, "Theme", Some(200_000))]);
         assert_eq!(a.find_track("Theme", Some(195.0)).unwrap().disc, 2);
         assert_eq!(a.find_track("Theme", Some(58.0)).unwrap().disc, 1);
+    }
+
+    #[test]
+    fn dir_comes_from_env_var_then_home() {
+        use std::ffi::OsString;
+        let env = |pairs: &'static [(&'static str, &'static str)]| {
+            move |k: &str| pairs.iter().find(|(n, _)| *n == k).map(|(_, v)| OsString::from(v))
+        };
+        let home = if cfg!(windows) { "USERPROFILE" } else { "HOME" };
+        let both: &'static [(&str, &str)] = Box::leak(Box::new([(DIR_VAR, "/data/ts"), (home, "/home/me")]));
+        assert_eq!(dir_from_env(env(both)), Some(PathBuf::from("/data/ts")));
+        let empty_var: &'static [(&str, &str)] = Box::leak(Box::new([(DIR_VAR, ""), (home, "/home/me")]));
+        assert_eq!(
+            dir_from_env(env(empty_var)),
+            Some(PathBuf::from("/home/me").join(".cache").join("tracksplitter"))
+        );
+        assert_eq!(dir_from_env(env(&[])), None);
     }
 
     #[test]

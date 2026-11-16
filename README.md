@@ -36,7 +36,7 @@ paths in the JSON are read relative to the JSON file.
 | `--artwork-max-size <PX>` | Scale embedded artwork so its longest side is at most this (default `1400`, `0` = no limit) |
 | `--no-lookup` | Don't look up album metadata and full-size artwork online (see below) |
 | `--refresh-lookup` | Ignore cached lookup results and search online again |
-| `--cache-dir <DIR>` | Use a different cache directory |
+| `--cache-dir <DIR>` | Use a different cache directory (see [Cache](#cache)) |
 | `-v, --verbose` | Show each album candidate that was checked |
 | `-y, --overwrite` | Overwrite existing files (by default they are skipped) |
 | `-n, --dry-run` | Print the ffmpeg commands without running them |
@@ -187,7 +187,9 @@ track title for Spotify.
 
 Lookups are cached in `~/.cache/tracksplitter` on macOS and Linux and in
 `%USERPROFILE%\.cache\tracksplitter` on Windows, and are shared by all
-recordings:
+recordings. To keep them somewhere else, set the `TRACKSPLITTER_DIR`
+environment variable, or pass `--cache-dir` (which takes precedence). That lets
+an automated tool keep its own cache and Spotify credentials apart from yours.
 
 ```
 albums/<source>-<id>.json   album metadata, including the full track list
@@ -215,6 +217,11 @@ https://developer.spotify.com/dashboard (choose the Web API; the redirect URI
 isn't used). The file is never overwritten, and on macOS and Linux it's
 readable only by you. Albums that weren't found before Spotify was set up are
 searched again.
+
+Instead of the file, the credentials can come from the environment variables
+`TRACKSPLITTER_SPOTIFY_CLIENT_ID` and `TRACKSPLITTER_SPOTIFY_CLIENT_SECRET`.
+When both are set they're used, and the file is neither read nor created. If
+only one is set, TrackSplitter warns and falls back to the file.
 
 Albums that couldn't be identified aren't searched again for 30 days unless you
 pass `--refresh-lookup`. Delete the directory to clear the cache.

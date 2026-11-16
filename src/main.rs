@@ -172,7 +172,8 @@ struct Common {
     #[arg(long, value_name = "CC", value_parser = parse_country)]
     itunes_country: Option<String>,
 
-    /// Cache directory [default: ~/.cache/tracksplitter, or
+    /// Where TrackSplitter keeps its cache and Spotify credentials file
+    /// [default: $TRACKSPLITTER_DIR if set, else ~/.cache/tracksplitter, or
     /// %USERPROFILE%\.cache\tracksplitter on Windows]
     #[arg(long)]
     cache_dir: Option<PathBuf>,

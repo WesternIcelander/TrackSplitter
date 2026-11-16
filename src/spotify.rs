@@ -9,6 +9,11 @@
 //! The file is created with empty values if it doesn't exist, so it can be
 //! filled in. Spotify lookups are enabled only when both values are set.
 //!
+//! Alternatively, both can be given in the environment variables
+//! `TRACKSPLITTER_SPOTIFY_CLIENT_ID` and `TRACKSPLITTER_SPOTIFY_CLIENT_SECRET`.
+//! When both are set they're used instead of the file, which is then neither
+//! read nor created.
+//!
 //! [`Client`] uses the app-only ("client credentials") login, so no user
 //! sign-in is needed.
 
@@ -21,6 +26,10 @@ use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
 
 pub const FILE_NAME: &str = "spotify-app-token.json";
+
+/// Environment variables that supply the credentials instead of the file.
+pub const ID_VAR: &str = "TRACKSPLITTER_SPOTIFY_CLIENT_ID";
+pub const SECRET_VAR: &str = "TRACKSPLITTER_SPOTIFY_CLIENT_SECRET";
 
 #[derive(Debug, Default, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
@@ -45,8 +54,24 @@ impl Credentials {
     }
 }
 
-/// Load the credentials, creating an empty template file if there is none.
+/// Load the credentials: from the environment variables if both are set,
+/// otherwise from the file, creating an empty template if there is none.
 pub fn load_or_create(cache_dir: &Path) -> Result<Status, String> {
+    load_with_env(cache_dir, |k| std::env::var(k).ok())
+}
+
+fn load_with_env(cache_dir: &Path, get: impl Fn(&str) -> Option<String>) -> Result<Status, String> {
+    let set = |k: &str| get(k).map(|v| v.trim().to_string()).filter(|v| !v.is_empty());
+    match (set(ID_VAR), set(SECRET_VAR)) {
+        (Some(client_id), Some(client_secret)) => return Ok(Status::Ready(Credentials { client_id, client_secret })),
+        (Some(_), None) | (None, Some(_)) => {
+            return Err(format!(
+                "only one of {ID_VAR} and {SECRET_VAR} is set; set both to use them, or neither to use {}",
+                cache_dir.join(FILE_NAME).display()
+            ));
+        }
+        (None, None) => {}
+    }
     let path = cache_dir.join(FILE_NAME);
     match std::fs::read(&path) {
         Ok(bytes) => {
@@ -306,6 +331,26 @@ pub fn languages() -> Vec<Option<String>> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn env_vars_take_precedence_over_the_file() {
+        let dir = std::env::temp_dir().join(format!("tracksplitter-spenv-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let both = |k: &str| match k {
+            ID_VAR => Some("id1".to_string()),
+            SECRET_VAR => Some("secret1".to_string()),
+            _ => None,
+        };
+        assert!(matches!(load_with_env(&dir, both).unwrap(), Status::Ready(c) if c.client_id == "id1"));
+        assert!(!dir.join(FILE_NAME).exists(), "no template file when the variables are set");
+
+        let one = |k: &str| (k == ID_VAR).then(|| "id1".to_string());
+        assert!(load_with_env(&dir, one).err().is_some_and(|e| e.contains(SECRET_VAR)));
+
+        let none = |_: &str| None;
+        assert!(matches!(load_with_env(&dir, none).unwrap(), Status::Created(_)));
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
 
     #[test]
     fn languages_put_english_and_default_last() {

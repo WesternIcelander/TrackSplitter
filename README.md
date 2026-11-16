@@ -67,6 +67,12 @@ cover looks the same as the recorded artwork. A different edition or an
 unrelated album with the same name is rejected. When several editions share a
 cover, it prefers one whose track list includes the track.
 
+Players don't always report artwork. A track recorded without artwork uses
+the album identified for another track with the same artist and album name,
+in the same recording or in the cache. These tracks are marked
+`no artwork recorded` in the output, and `album matched by name` when an
+album was found.
+
 The only data sent to these services is the artist and album name.
 
 ## Cache

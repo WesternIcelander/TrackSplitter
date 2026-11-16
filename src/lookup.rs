@@ -109,6 +109,17 @@ impl Fetcher {
         Some(album)
     }
 
+    /// Find a cached album by artist and album name alone, for entries recorded
+    /// without artwork. Only names under which an album was identified by its
+    /// cover (or the album's own name from the source) are considered.
+    pub fn cached_by_name(&self, q: &Query) -> Option<AlbumInfo> {
+        let alias = alias(q);
+        self.cache
+            .albums()
+            .into_iter()
+            .find(|a| a.aliases.contains(&alias) || alias_of(&a.artist, &a.title) == alias)
+    }
+
     pub fn lookup(&mut self, recorded_art: &Path, q: &Query, refresh: bool) -> Outcome {
         let bytes = match std::fs::read(recorded_art) {
             Ok(b) => b,
@@ -607,7 +618,8 @@ fn alias_of(artist: &str, album: &str) -> String {
     format!("{}|{}", normalize(artist), normalize(album))
 }
 
-fn alias(q: &Query) -> String {
+/// Normalized "artist|album" key for an entry.
+pub fn alias(q: &Query) -> String {
     let album = if q.album.trim().is_empty() { q.title } else { q.album };
     alias_of(pick_artist(q), album)
 }

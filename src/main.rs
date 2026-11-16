@@ -101,13 +101,14 @@ struct Cli {
     #[arg(long, value_name = "PX", default_value_t = 1400)]
     artwork_max_size: u32,
 
-    /// Identify each album online (iTunes, Deezer, MusicBrainz) using the recorded
-    /// artwork, then add track/disc numbers, release date, genre, etc. and embed
-    /// the full-size cover. Results are cached and shared between recordings.
-    #[arg(short, long)]
-    lookup: bool,
+    /// Don't look up albums online. By default each album is identified (iTunes,
+    /// Deezer, MusicBrainz) using the recorded artwork, to add track/disc numbers,
+    /// release date, genre, etc. and the full-size cover. Results are cached and
+    /// shared between recordings.
+    #[arg(long, conflicts_with = "refresh_lookup")]
+    no_lookup: bool,
 
-    /// Like --lookup, but ignore cached results and search again
+    /// Ignore cached lookup results and search online again
     #[arg(long)]
     refresh_lookup: bool,
 
@@ -116,7 +117,7 @@ struct Cli {
     #[arg(long)]
     cache_dir: Option<PathBuf>,
 
-    /// Show each album candidate that was checked during --lookup
+    /// Show each album candidate that was checked during lookup
     #[arg(short, long)]
     verbose: bool,
 
@@ -180,15 +181,17 @@ fn run(cli: Cli) -> Result<(), String> {
     }
 
     let cache_dir = cli.cache_dir.clone().or_else(Cache::default_dir);
-    let (albums, cache) = if cli.lookup || cli.refresh_lookup {
-        let dir = cache_dir
-            .clone()
-            .ok_or("cannot find your home directory for the cache; pass --cache-dir")?;
-        let mut fetcher = Fetcher::new(Cache::new(dir), cli.verbose);
-        let albums = resolve_albums(&cli, &rec.entries, &base, &mut fetcher);
-        (albums, Some(fetcher))
-    } else {
-        (HashMap::new(), None)
+    let (albums, cache) = match (&cache_dir, cli.no_lookup) {
+        (_, true) => (HashMap::new(), None),
+        (None, false) => {
+            eprintln!("warning: cannot find your home directory for the cache; skipping album lookup (pass --cache-dir to enable it)");
+            (HashMap::new(), None)
+        }
+        (Some(dir), false) => {
+            let mut fetcher = Fetcher::new(Cache::new(dir.clone()), cli.verbose);
+            let albums = resolve_albums(&cli, &rec.entries, &base, &mut fetcher);
+            (albums, Some(fetcher))
+        }
     };
 
     let mut scaler = Scaler::new(

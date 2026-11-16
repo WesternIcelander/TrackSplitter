@@ -34,8 +34,8 @@ paths in the JSON are read relative to the JSON file.
 | `--min-duration <SECS>` | Skip entries shorter than this (for example, partial tracks) |
 | `--no-artwork` | Don't embed artwork |
 | `--artwork-max-size <PX>` | Scale embedded artwork so its longest side is at most this (default `1400`, `0` = no limit) |
-| `-l, --lookup` | Look up album metadata and full-size artwork online (see below) |
-| `--refresh-lookup` | Like `--lookup`, but ignore cached results |
+| `--no-lookup` | Don't look up album metadata and full-size artwork online (see below) |
+| `--refresh-lookup` | Ignore cached lookup results and search online again |
 | `--cache-dir <DIR>` | Use a different cache directory |
 | `-v, --verbose` | Show each album candidate that was checked |
 | `-y, --overwrite` | Overwrite existing files (by default they are skipped) |
@@ -46,8 +46,7 @@ paths in the JSON are read relative to the JSON file.
 
 Every file gets title, artist, album and album artist from the JSON file.
 
-With `--lookup`, TrackSplitter identifies each album online and adds what it
-finds:
+TrackSplitter also identifies each album online and adds what it finds:
 
 - track number and the number of tracks on the disc (`22/62`)
 - disc number and disc count, only when the album has more than one disc
@@ -55,7 +54,7 @@ finds:
 - album artist, if the player didn't supply one
 - the full-size cover in place of the recorded artwork
 
-A value is only written when it's known. Without `--lookup`, or when an album
+A value is only written when it's known. With `--no-lookup`, or when an album
 can't be identified, tracks get no track number at all rather than a guessed
 one. WAV files get no tags.
 

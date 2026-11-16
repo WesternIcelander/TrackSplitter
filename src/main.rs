@@ -150,6 +150,12 @@ struct Common {
     #[arg(long)]
     refresh_lookup: bool,
 
+    /// iTunes Store country to look in first, as a two-letter code (e.g. ca),
+    /// before the US store. Use your Apple account's country: some albums are
+    /// only sold in some countries.
+    #[arg(long, value_name = "CC", value_parser = parse_country)]
+    itunes_country: Option<String>,
+
     /// Cache directory [default: ~/.cache/tracksplitter, or
     /// %USERPROFILE%\.cache\tracksplitter on Windows]
     #[arg(long)]
@@ -405,7 +411,20 @@ fn make_fetcher(common: &Common, report: &mut Report) -> Option<Fetcher> {
             None
         }
     };
-    Some(Fetcher::new(Cache::new(dir), common.verbose, creds))
+    let mut fetcher = Fetcher::new(Cache::new(dir), common.verbose, creds);
+    if let Some(c) = &common.itunes_country {
+        fetcher.set_itunes_country(c);
+    }
+    Some(fetcher)
+}
+
+fn parse_country(s: &str) -> Result<String, String> {
+    let c = s.trim().to_lowercase();
+    if c.len() == 2 && c.chars().all(|ch| ch.is_ascii_lowercase()) {
+        Ok(c)
+    } else {
+        Err("expected a two-letter country code, such as ca or us".into())
+    }
 }
 
 /// Things to repeat at the end of the run, so they aren't lost in the scroll.

@@ -79,7 +79,9 @@ from .m4a files by default (`--keep-purchase-info` keeps it):
 - the purchase-info box in the audio track (`pinf`, or `sinf` in older iTunes
   Plus purchases), which holds the buyer's name and an account ID. It's
   replaced by empty padding of the same size, so nothing else in the file
-  moves. Copy-protected files need this box to play and are left alone.
+  moves. Copy-protected files need this box to play and are left alone: the
+  box is only removed after ffmpeg has decoded the start of the audio without
+  it. Files that fail that check are flagged in the summary.
 
 Apple's catalog IDs (`cnID`, `plID`, `atID`) and the purchase date are kept.
 

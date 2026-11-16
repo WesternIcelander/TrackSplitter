@@ -57,6 +57,11 @@ pub struct RepairArgs {
     #[arg(long)]
     keep_purchase_info: bool,
 
+    /// ffmpeg executable, used to check that audio isn't copy-protected
+    /// before its purchase info is removed
+    #[arg(long, default_value = "ffmpeg")]
+    ffmpeg: PathBuf,
+
     #[command(flatten)]
     common: Common,
 }
@@ -186,7 +191,7 @@ pub fn run(args: RepairArgs) -> Result<(), String> {
             }
         }
         let track = album.and_then(|a| a.find_track(&info.title, info.duration));
-        if let (Some(a), None) = (album, track) {
+        if let (Some(a), None, None) = (album, track, info.track.0) {
             attention.push(format!(
                 "not found in the track list of {} - {} ({}), so no track number was added",
                 a.artist, a.title, a.source
@@ -230,7 +235,28 @@ pub fn run(args: RepairArgs) -> Result<(), String> {
         if let Some((_, w)) = &cover {
             what.push(format!("cover {w}px"));
         }
-        let strip = !args.keep_purchase_info && (!info.purchase_tags.is_empty() || info.purchase_sinf);
+        let mut strip = !args.keep_purchase_info && (!info.purchase_tags.is_empty() || info.purchase_sinf);
+        if strip && info.purchase_sinf {
+            // Encrypted audio needs its purchase-info box to play. Only remove
+            // it when the audio can be decoded without it.
+            match audio_decodes(&args.ffmpeg, src) {
+                Some(true) => {}
+                Some(false) => {
+                    strip = false;
+                    attention.push(
+                        "the audio couldn't be decoded, so it may be copy-protected; its purchase info was left in place"
+                            .into(),
+                    );
+                }
+                None => {
+                    strip = false;
+                    attention.push(format!(
+                        "{} couldn't be run to check the audio isn't copy-protected; its purchase info was left in place",
+                        args.ffmpeg.display()
+                    ));
+                }
+            }
+        }
         if strip {
             let mut removed = Vec::new();
             if info.purchase_tags.contains(&"apID") {
@@ -542,6 +568,19 @@ fn walk(dir: &Path, out: &mut Vec<PathBuf>) -> std::io::Result<()> {
         }
     }
     Ok(())
+}
+
+/// Whether ffmpeg decodes the start of the audio without errors; None if
+/// ffmpeg can't be run.
+fn audio_decodes(ffmpeg: &Path, path: &Path) -> Option<bool> {
+    let out = std::process::Command::new(ffmpeg)
+        .args(["-v", "error", "-t", "20", "-i"])
+        .arg(path)
+        .args(["-map", "0:a:0", "-f", "null", "-"])
+        .stdin(std::process::Stdio::null())
+        .output()
+        .ok()?;
+    Some(out.status.success() && out.stderr.is_empty())
 }
 
 fn image_width(bytes: &[u8]) -> Option<u32> {

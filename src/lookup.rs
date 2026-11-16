@@ -76,6 +76,8 @@ pub struct Fetcher {
     agent: ureq::Agent,
     cache: Cache,
     spotify: Option<spotify::Client>,
+    /// iTunes Store countries to look in, in order (always ends with "us").
+    itunes_countries: Vec<String>,
     last_musicbrainz: Option<Instant>,
     verbose: bool,
 }
@@ -88,7 +90,30 @@ impl Fetcher {
             .build();
         let agent: ureq::Agent = config.into();
         let spotify = spotify.map(|c| spotify::Client::new(agent.clone(), c));
-        Fetcher { agent, cache, spotify, last_musicbrainz: None, verbose }
+        Fetcher { agent, cache, spotify, itunes_countries: vec!["us".into()], last_musicbrainz: None, verbose }
+    }
+
+    /// Look in this iTunes Store country first, then the US store.
+    pub fn set_itunes_country(&mut self, country: &str) {
+        let c = country.trim().to_lowercase();
+        self.itunes_countries = if c.is_empty() || c == "us" { vec!["us".into()] } else { vec![c, "us".into()] };
+    }
+
+    /// Call the iTunes Search API in each store country in turn, returning the
+    /// first answer with results. Asking only when needed keeps within
+    /// Apple's rate limit (about 20 requests a minute).
+    fn itunes(&self, endpoint: &str, params: &[(&str, &str)]) -> Result<Value, String> {
+        let mut last = None;
+        for country in &self.itunes_countries {
+            let mut p = params.to_vec();
+            p.push(("country", country));
+            let v = self.get_json(&format!("https://itunes.apple.com/{endpoint}"), &p)?;
+            if v["resultCount"].as_u64().unwrap_or(0) > 0 {
+                return Ok(v);
+            }
+            last = Some(v);
+        }
+        Ok(last.unwrap_or_default())
     }
 
     pub fn cache(&self) -> &Cache {
@@ -103,17 +128,26 @@ impl Fetcher {
     /// Look up the album for this artwork (image file bytes) using only the cache.
     pub fn cached_bytes(&self, bytes: &[u8], q: &Query) -> Option<AlbumInfo> {
         let sum = checksum(bytes);
-        if let Some(key) = self.cache.lookup(&sum).and_then(|r| r.album) {
-            return self.cache.album(&key);
+        let mut album = match self.cache.lookup(&sum).and_then(|r| r.album) {
+            // This artwork was matched to the album's cover before.
+            Some(key) => self.cache.album(&key)?,
+            None => {
+                // Same album captured from a different player: match by name,
+                // then verify the cover.
+                let print = fingerprint(&image::load_from_memory(bytes).ok()?);
+                let album = self.cache.albums().into_iter().find(|a| {
+                    known_as(a, q)
+                        && from_hex(&a.fingerprint).is_some_and(|f| distance(&print, &f) <= MATCH_THRESHOLD)
+                })?;
+                let _ = self.cache.save_lookup(&sum, Some(&album.key), &alias(q), false);
+                album
+            }
+        };
+        if album.name_only {
+            // Found by names alone before; a matching cover confirms it.
+            album.name_only = false;
+            let _ = self.cache.save_album(&mut album);
         }
-        // Same album captured from a different player: match by name, then verify the cover.
-        let alias = alias(q);
-        let print = fingerprint(&image::load_from_memory(bytes).ok()?);
-        let album = self.cache.albums().into_iter().find(|a| {
-            known_as(a, q)
-                && from_hex(&a.fingerprint).is_some_and(|f| distance(&print, &f) <= MATCH_THRESHOLD)
-        })?;
-        let _ = self.cache.save_lookup(&sum, Some(&album.key), &alias, false);
         Some(album)
     }
 
@@ -141,7 +175,7 @@ impl Fetcher {
             }
         }
         let id = id.to_string();
-        let v = match self.get_json("https://itunes.apple.com/lookup", &[("id", &id)]) {
+        let v = match self.itunes("lookup", &[("id", &id)]) {
             Ok(v) => v,
             Err(e) => return not_found(format!("iTunes: {e}")),
         };
@@ -188,7 +222,7 @@ impl Fetcher {
             }
         }
         let id = track_id.to_string();
-        let v = match self.get_json("https://itunes.apple.com/lookup", &[("id", &id)]) {
+        let v = match self.itunes("lookup", &[("id", &id)]) {
             Ok(v) => v,
             Err(e) => return not_found(format!("iTunes: {e}")),
         };
@@ -694,8 +728,8 @@ impl Fetcher {
     // ---- search -------------------------------------------------------------
 
     fn search_itunes(&self, term: &str) -> Result<Vec<Candidate>, String> {
-        let v = self.get_json(
-            "https://itunes.apple.com/search",
+        let v = self.itunes(
+            "search",
             &[("term", term), ("entity", "album"), ("limit", "10")],
         )?;
         Ok(array(&v, "results")
@@ -792,8 +826,8 @@ impl Fetcher {
     }
 
     fn itunes_details(&self, id: &str) -> Result<AlbumInfo, String> {
-        let v = self.get_json(
-            "https://itunes.apple.com/lookup",
+        let v = self.itunes(
+            "lookup",
             &[("id", id), ("entity", "song"), ("limit", "200")],
         )?;
         let mut rows = array(&v, "results");

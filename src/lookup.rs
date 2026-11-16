@@ -97,16 +97,20 @@ impl Fetcher {
 
     /// Look up the album using only the cache.
     pub fn cached(&self, recorded_art: &Path, q: &Query) -> Option<AlbumInfo> {
-        let bytes = std::fs::read(recorded_art).ok()?;
-        let sum = checksum(&bytes);
+        self.cached_bytes(&std::fs::read(recorded_art).ok()?, q)
+    }
+
+    /// Look up the album for this artwork (image file bytes) using only the cache.
+    pub fn cached_bytes(&self, bytes: &[u8], q: &Query) -> Option<AlbumInfo> {
+        let sum = checksum(bytes);
         if let Some(key) = self.cache.lookup(&sum).and_then(|r| r.album) {
             return self.cache.album(&key);
         }
         // Same album captured from a different player: match by name, then verify the cover.
         let alias = alias(q);
-        let print = fingerprint(&image::load_from_memory(&bytes).ok()?);
+        let print = fingerprint(&image::load_from_memory(bytes).ok()?);
         let album = self.cache.albums().into_iter().find(|a| {
-            (a.aliases.contains(&alias) || alias_of(&a.artist, &a.title) == alias)
+            known_as(a, q)
                 && from_hex(&a.fingerprint).is_some_and(|f| distance(&print, &f) <= MATCH_THRESHOLD)
         })?;
         let _ = self.cache.save_lookup(&sum, Some(&album.key), &alias, false);
@@ -117,21 +121,99 @@ impl Fetcher {
     /// without artwork. Only names under which an album was identified by its
     /// cover (or the album's own name from the source) are considered.
     pub fn cached_by_name(&self, q: &Query) -> Option<AlbumInfo> {
-        let alias = alias(q);
-        self.cache
-            .albums()
-            .into_iter()
-            .find(|a| a.aliases.contains(&alias) || alias_of(&a.artist, &a.title) == alias)
+        self.cache.albums().into_iter().find(|a| known_as(a, q))
     }
 
     pub fn lookup(&mut self, recorded_art: &Path, q: &Query, refresh: bool) -> Outcome {
-        let bytes = match std::fs::read(recorded_art) {
-            Ok(b) => b,
-            Err(e) => return not_found(format!("cannot read {}: {e}", recorded_art.display())),
+        match std::fs::read(recorded_art) {
+            Ok(bytes) => self.lookup_bytes(&bytes, q, refresh),
+            Err(e) => not_found(format!("cannot read {}: {e}", recorded_art.display())),
+        }
+    }
+
+    /// Look up an album by Apple's album ID (the `plID` atom in files from the
+    /// iTunes Store and iTunes Match), using the cache when possible.
+    pub fn lookup_itunes_id(&mut self, id: u64, q: &Query, refresh: bool) -> Outcome {
+        let key = format!("itunes-{id}");
+        if !refresh {
+            if let Some(album) = self.cache.album(&key) {
+                return Outcome::Found { album: Box::new(album), cached: true };
+            }
+        }
+        let id = id.to_string();
+        let v = match self.get_json("https://itunes.apple.com/lookup", &[("id", &id)]) {
+            Ok(v) => v,
+            Err(e) => return not_found(format!("iTunes: {e}")),
         };
+        let Some(c) = array(&v, "results").find(|r| r["wrapperType"] == "collection") else {
+            return not_found(format!("iTunes has no album with ID {id}"));
+        };
+        let Some(thumb) = c["artworkUrl100"].as_str() else {
+            return not_found(format!("iTunes album {id} has no artwork"));
+        };
+        let base = thumb.rsplit_once('/').map_or(thumb, |(b, _)| b);
+        let cand = Candidate {
+            source: Source::ITunes,
+            id: id.clone(),
+            artist: str_of(&c["artistName"]),
+            album: str_of(&c["collectionName"]),
+            thumb_url: thumb.to_string(),
+            full_url: format!("{base}/3000x3000bb.jpg"),
+        };
+        let mut album = match self.details(&cand, q.title) {
+            Ok(a) => a,
+            Err(e) => return not_found(format!("iTunes: album details failed: {e}")),
+        };
+        match self.download_image(&cand.full_url) {
+            Ok((img, bytes, format)) => {
+                album.fingerprint = to_hex(&fingerprint(&img));
+                let ext = if format == ImageFormat::Png { "png" } else { "jpg" };
+                match self.cache.save_artwork(&album.key, ext, &bytes) {
+                    Ok(file) => album.artwork = Some(ArtworkInfo { file, width: img.width(), height: img.height() }),
+                    Err(e) => eprintln!("warning: {e}"),
+                }
+            }
+            Err(e) => self.log(&format!("iTunes: cover download failed: {e}")),
+        }
+        self.save(album, &format!("appleid-{id}"), q)
+    }
+
+    /// Look up an album by Apple's track ID (the `cnID` atom, which iTunes
+    /// Match downloads carry instead of an album ID).
+    pub fn lookup_itunes_track(&mut self, track_id: u64, q: &Query, refresh: bool) -> Outcome {
+        let key = format!("appletrack-{track_id}");
+        if !refresh {
+            if let Some(album) = self.cached_itunes_track(track_id) {
+                return Outcome::Found { album: Box::new(album), cached: true };
+            }
+        }
+        let id = track_id.to_string();
+        let v = match self.get_json("https://itunes.apple.com/lookup", &[("id", &id)]) {
+            Ok(v) => v,
+            Err(e) => return not_found(format!("iTunes: {e}")),
+        };
+        let Some(album_id) = array(&v, "results").find_map(|r| r["collectionId"].as_u64()) else {
+            return not_found(format!("iTunes has no track with ID {track_id}"));
+        };
+        let outcome = self.lookup_itunes_id(album_id, q, refresh);
+        if let Outcome::Found { album, .. } = &outcome {
+            let _ = self.cache.save_lookup(&key, Some(&album.key), &alias(q), self.spotify.is_some());
+        }
+        outcome
+    }
+
+    /// The cached album for Apple's track ID, if it was looked up before.
+    pub fn cached_itunes_track(&self, track_id: u64) -> Option<AlbumInfo> {
+        let key = self.cache.lookup(&format!("appletrack-{track_id}"))?.album?;
+        self.cache.album(&key)
+    }
+
+    /// Look up the album for this artwork (image file bytes).
+    pub fn lookup_bytes(&mut self, bytes: &[u8], q: &Query, refresh: bool) -> Outcome {
+        let bytes = bytes.to_vec();
         let sum = checksum(&bytes);
         if !refresh {
-            if let Some(album) = self.cached(recorded_art, q) {
+            if let Some(album) = self.cached_bytes(&bytes, q) {
                 return Outcome::Found { album: Box::new(album), cached: true };
             }
             if self.cache.lookup(&sum).is_some_and(|r| r.is_fresh_miss(self.spotify.is_some())) {
@@ -141,7 +223,7 @@ impl Fetcher {
 
         let reference = match image::load_from_memory(&bytes) {
             Ok(img) => img,
-            Err(e) => return not_found(format!("cannot decode {}: {e}", recorded_art.display())),
+            Err(e) => return not_found(format!("cannot decode the artwork: {e}")),
         };
         let ref_print = fingerprint(&reference);
         let ref_aspect = aspect(&reference);
@@ -328,10 +410,10 @@ impl Fetcher {
     /// is marked `name_only`.
     fn name_lookup(&mut self, q: &Query) -> Result<Option<AlbumInfo>, String> {
         let artist = pick_artist(q);
-        let clean = strip_brackets(q.album);
+        let clean = strip_brackets(&strip_store_suffix(q.album));
         let mut queries = vec![format!("{artist} {}", q.album), format!("{artist} {clean}")];
         queries.dedup();
-        let want_album = normalize(q.album);
+
         let want_artists: Vec<String> =
             [q.artist, q.album_artist].iter().map(|a| normalize(a)).filter(|a| !a.is_empty()).collect();
         let mut errors = Vec::new();
@@ -351,7 +433,7 @@ impl Fetcher {
                     }
                 };
                 for cand in candidates {
-                    if normalize(&cand.album) != want_album
+                    if !same_album(&cand.album, q.album)
                         || !want_artists.contains(&normalize(&cand.artist))
                         || !seen.insert((source.slug(), cand.id.clone()))
                     {
@@ -462,7 +544,7 @@ impl Fetcher {
                             }
                         }
                         None => {
-                            let ok = artist_matches(&hit, q) && normalize(&hit.album_name) == normalize(q.album);
+                            let ok = artist_matches(&hit, q) && same_album(&hit.album_name, q.album);
                             self.log(&format!("{label}: {}", if ok { "names match" } else { "names differ" }));
                             if !ok {
                                 continue;
@@ -924,6 +1006,24 @@ fn pick_artist<'a>(q: &Query<'a>) -> &'a str {
     }
 }
 
+/// "Retox - EP" -> "Retox". The iTunes Store adds " - EP" and " - Single" to
+/// album names; other services usually don't.
+pub fn strip_store_suffix(album: &str) -> String {
+    let t = album.trim();
+    for suffix in [" - EP", " - Single"] {
+        if t.len() > suffix.len() && t[t.len() - suffix.len()..].eq_ignore_ascii_case(suffix) {
+            return t[..t.len() - suffix.len()].trim_end().to_string();
+        }
+    }
+    t.to_string()
+}
+
+/// Album names that match exactly, apart from case, punctuation and the
+/// iTunes Store's " - EP"/" - Single" suffix.
+fn same_album(a: &str, b: &str) -> bool {
+    normalize(a) == normalize(b) || normalize(&strip_store_suffix(a)) == normalize(&strip_store_suffix(b))
+}
+
 /// Whether one of the hit's artists (or all of them together) is the entry's
 /// artist or album artist.
 fn artist_matches(hit: &Hit, q: &Query) -> bool {
@@ -941,10 +1041,26 @@ fn alias_of(artist: &str, album: &str) -> String {
     format!("{}|{}", normalize(artist), normalize(album))
 }
 
-/// Normalized "artist|album" key for an entry.
+/// Normalized "album artist|album" key for an entry. Uses the album artist,
+/// even "Various Artists", so every track of a compilation has the same key.
 pub fn alias(q: &Query) -> String {
     let album = if q.album.trim().is_empty() { q.title } else { q.album };
+    let artist = if q.album_artist.trim().is_empty() { q.artist } else { q.album_artist };
+    alias_of(artist, album)
+}
+
+/// The key used before compilations were keyed by album artist (the track
+/// artist for "Various Artists"); still matched so older cache entries work.
+fn legacy_alias(q: &Query) -> String {
+    let album = if q.album.trim().is_empty() { q.title } else { q.album };
     alias_of(pick_artist(q), album)
+}
+
+/// Whether the cached album was found under this entry's names before.
+fn known_as(a: &AlbumInfo, q: &Query) -> bool {
+    let (now, legacy) = (alias(q), legacy_alias(q));
+    let own = alias_of(&a.artist, &a.title);
+    a.aliases.iter().any(|x| *x == now || *x == legacy) || own == now || own == legacy
 }
 
 fn lucene_escape(s: &str) -> String {
@@ -1025,6 +1141,16 @@ mod tests {
         assert!(artist_matches(&hit, &q("Nanahira", "")));
         assert!(artist_matches(&hit, &q("Someone", "Cherry Brown")));
         assert!(!artist_matches(&hit, &q("Someone Else", "Various Artists")));
+    }
+
+    #[test]
+    fn store_suffixes_dont_block_album_matches() {
+        assert_eq!(strip_store_suffix("Retox - EP"), "Retox");
+        assert_eq!(strip_store_suffix("Song - Single"), "Song");
+        assert_eq!(strip_store_suffix("EP"), "EP");
+        assert!(same_album("Retox - EP", "Retox"));
+        assert!(same_album("RETOX", "Retox - ep"));
+        assert!(!same_album("Retox - EP", "Retox Deluxe"));
     }
 
     #[test]

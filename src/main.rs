@@ -6,6 +6,7 @@ mod artwork;
 mod cache;
 mod lookup;
 mod m4a;
+mod repair;
 mod spotify;
 
 use clap::{Parser, ValueEnum};
@@ -74,10 +75,32 @@ impl Format {
 }
 
 #[derive(Parser, Debug)]
-#[command(version, about = "Split an OBS recording into audio tracks using its media JSON file")]
+#[command(
+    version,
+    about = "Split an OBS recording into audio tracks using its media JSON file",
+    args_conflicts_with_subcommands = true,
+    subcommand_negates_reqs = true
+)]
 struct Cli {
+    #[command(subcommand)]
+    command: Option<Cmd>,
+
+    #[command(flatten)]
+    split: SplitArgs,
+}
+
+#[derive(clap::Subcommand, Debug)]
+enum Cmd {
+    /// Fill in missing metadata (track numbers, release date, cover, ...) of
+    /// existing audio files, whether or not TrackSplitter made them
+    Repair(repair::RepairArgs),
+}
+
+#[derive(clap::Args, Debug)]
+struct SplitArgs {
     /// Path to the recording's .media.json file
-    json: PathBuf,
+    #[arg(required = true)]
+    json: Option<PathBuf>,
 
     /// Output directory [default: "<json name>.tracks" next to the JSON file]
     #[arg(short, long)]
@@ -95,6 +118,17 @@ struct Cli {
     #[arg(long, default_value_t = 0.0)]
     min_duration: f64,
 
+    /// ffmpeg executable to use
+    #[arg(long, default_value = "ffmpeg")]
+    ffmpeg: PathBuf,
+
+    #[command(flatten)]
+    common: Common,
+}
+
+/// Options shared by splitting and repair.
+#[derive(clap::Args, Debug)]
+struct Common {
     /// Don't embed artwork
     #[arg(long)]
     no_artwork: bool,
@@ -104,10 +138,11 @@ struct Cli {
     #[arg(long, value_name = "PX", default_value_t = 1400)]
     artwork_max_size: u32,
 
-    /// Don't look up albums online. By default each album is identified (iTunes,
-    /// Deezer, MusicBrainz) using the recorded artwork, to add track/disc numbers,
-    /// release date, genre, etc. and the full-size cover. Results are cached and
-    /// shared between recordings.
+    /// Don't look up albums online. When splitting, album lookup is skipped
+    /// entirely; repair still uses what's in the cache. By default each album
+    /// is identified (iTunes, Deezer, MusicBrainz, Spotify) using its artwork,
+    /// to add track/disc numbers, release date, genre, etc. and the full-size
+    /// cover. Results are cached and shared between runs.
     #[arg(long, conflicts_with = "refresh_lookup")]
     no_lookup: bool,
 
@@ -128,17 +163,18 @@ struct Cli {
     #[arg(short = 'y', long)]
     overwrite: bool,
 
-    /// Print what would be done without running ffmpeg
+    /// Show what would be done without writing anything
     #[arg(short = 'n', long)]
     dry_run: bool,
-
-    /// ffmpeg executable to use
-    #[arg(long, default_value = "ffmpeg")]
-    ffmpeg: PathBuf,
 }
 
 fn main() -> ExitCode {
-    match run(Cli::parse()) {
+    let cli = Cli::parse();
+    let result = match cli.command {
+        Some(Cmd::Repair(args)) => repair::run(args),
+        None => run(cli.split),
+    };
+    match result {
         Ok(()) => ExitCode::SUCCESS,
         Err(e) => {
             eprintln!("error: {e}");
@@ -147,15 +183,14 @@ fn main() -> ExitCode {
     }
 }
 
-fn run(cli: Cli) -> Result<(), String> {
-    let text = std::fs::read_to_string(&cli.json)
-        .map_err(|e| format!("cannot read {}: {e}", cli.json.display()))?;
-    let rec: Recording = serde_json::from_str(&text)
-        .map_err(|e| format!("cannot parse {}: {e}", cli.json.display()))?;
+fn run(cli: SplitArgs) -> Result<(), String> {
+    let json = cli.json.clone().ok_or("no .media.json file given")?;
+    let text = std::fs::read_to_string(&json).map_err(|e| format!("cannot read {}: {e}", json.display()))?;
+    let rec: Recording =
+        serde_json::from_str(&text).map_err(|e| format!("cannot parse {}: {e}", json.display()))?;
 
     // Paths inside the JSON are relative to the JSON file's directory.
-    let base = cli
-        .json
+    let base = json
         .parent()
         .filter(|p| !p.as_os_str().is_empty())
         .unwrap_or(Path::new("."))
@@ -166,7 +201,7 @@ fn run(cli: Cli) -> Result<(), String> {
     }
 
     let out_dir = cli.output.clone().unwrap_or_else(|| {
-        let name = cli.json.file_name().unwrap_or_default().to_string_lossy();
+        let name = json.file_name().unwrap_or_default().to_string_lossy();
         let stem = name
             .strip_suffix(".media.json")
             .or_else(|| name.strip_suffix(".json"))
@@ -175,52 +210,26 @@ fn run(cli: Cli) -> Result<(), String> {
     });
 
     if rec.entries.is_empty() {
-        println!("No entries in {}", cli.json.display());
+        println!("No entries in {}", json.display());
         return Ok(());
     }
-    if !cli.dry_run {
+    if !cli.common.dry_run {
         std::fs::create_dir_all(&out_dir)
             .map_err(|e| format!("cannot create {}: {e}", out_dir.display()))?;
     }
 
     let mut report = Report::default();
-    let cache_dir = cli.cache_dir.clone().or_else(Cache::default_dir);
-    let (albums, cache) = match (&cache_dir, cli.no_lookup) {
-        (_, true) => (Vec::new(), None),
-        (None, false) => {
-            report.notice("cannot find your home directory for the cache; album lookup was skipped (pass --cache-dir to enable it)");
-            (Vec::new(), None)
-        }
-        (Some(dir), false) => {
-            let creds = match spotify::load_or_create(dir) {
-                Ok(spotify::Status::Created(p)) => {
-                    report.notice(format!(
-                        "created {}: fill in clientId and clientSecret from your Spotify app",
-                        p.display()
-                    ));
-                    None
-                }
-                Ok(spotify::Status::Empty(p)) => {
-                    if cli.verbose {
-                        println!("spotify: no credentials in {}", p.display());
-                    }
-                    None
-                }
-                Ok(spotify::Status::Ready(c)) => Some(c),
-                Err(e) => {
-                    report.notice(e);
-                    None
-                }
-            };
-            let mut fetcher = Fetcher::new(Cache::new(dir.clone()), cli.verbose, creds);
-            let albums = resolve_albums(&cli, &rec.entries, &base, &mut fetcher);
-            (albums, Some(fetcher))
-        }
+    let cache_dir = cli.common.cache_dir.clone().or_else(Cache::default_dir);
+    let mut fetcher = make_fetcher(&cli.common, &mut report);
+    let albums = match fetcher.as_mut() {
+        Some(f) => resolve_albums(&cli.common, &rec.entries, &base, f),
+        None => Vec::new(),
     };
+    let cache = fetcher;
 
     let mut scaler = Scaler::new(
         &cache_dir.unwrap_or_else(|| std::env::temp_dir().join("tracksplitter")),
-        cli.artwork_max_size,
+        cli.common.artwork_max_size,
     );
 
     let width = rec.entries.len().to_string().len().max(2);
@@ -252,7 +261,7 @@ fn run(cli: Cli) -> Result<(), String> {
             cli.format.ext()
         );
         let out_path = out_dir.join(file_name);
-        if out_path.exists() && !cli.overwrite && !cli.dry_run {
+        if out_path.exists() && !cli.common.overwrite && !cli.common.dry_run {
             println!("[{num}] exists, skipping (use -y to overwrite): {}", out_path.display());
             report.existing += 1;
             continue;
@@ -271,7 +280,7 @@ fn run(cli: Cli) -> Result<(), String> {
         let album = resolved.map(|r| r.album.as_ref());
         let track = album.and_then(|a| a.find_track(&entry.title, Some(duration)));
 
-        let artwork = if cli.no_artwork || !cli.format.supports_artwork() {
+        let artwork = if cli.common.no_artwork || !cli.format.supports_artwork() {
             None
         } else {
             album
@@ -279,7 +288,7 @@ fn run(cli: Cli) -> Result<(), String> {
                 .and_then(|(a, f)| f.cache().artwork_path(a))
                 .or(recorded_art)
                 .map(|p| {
-                    scaler.fit(&p, !cli.dry_run).unwrap_or_else(|e| {
+                    scaler.fit(&p, !cli.common.dry_run).unwrap_or_else(|e| {
                         attention.push(format!("{e}; artwork embedded at full size"));
                         p
                     })
@@ -330,7 +339,7 @@ fn run(cli: Cli) -> Result<(), String> {
             fmt_time(end),
             out_path.display()
         );
-        if cli.dry_run {
+        if cli.common.dry_run {
             println!("     {} {}", cli.ffmpeg.display(), shell_join(&args));
             if !freeform.is_empty() {
                 let list: Vec<String> = freeform.iter().map(|(k, v)| format!("{k}={v}")).collect();
@@ -361,7 +370,7 @@ fn run(cli: Cli) -> Result<(), String> {
         report.written += 1;
     }
 
-    report.print(cli.dry_run);
+    report.print(cli.common.dry_run);
     if report.failed.is_empty() {
         Ok(())
     } else {
@@ -369,10 +378,41 @@ fn run(cli: Cli) -> Result<(), String> {
     }
 }
 
+/// Set up album lookup: the cache directory and Spotify credentials. None when
+/// lookup is turned off or there's no cache directory.
+fn make_fetcher(common: &Common, report: &mut Report) -> Option<Fetcher> {
+    if common.no_lookup {
+        return None;
+    }
+    let Some(dir) = common.cache_dir.clone().or_else(Cache::default_dir) else {
+        report.notice("cannot find your home directory for the cache; album lookup was skipped (pass --cache-dir to enable it)");
+        return None;
+    };
+    let creds = match spotify::load_or_create(&dir) {
+        Ok(spotify::Status::Created(p)) => {
+            report.notice(format!("created {}: fill in clientId and clientSecret from your Spotify app", p.display()));
+            None
+        }
+        Ok(spotify::Status::Empty(p)) => {
+            if common.verbose {
+                println!("spotify: no credentials in {}", p.display());
+            }
+            None
+        }
+        Ok(spotify::Status::Ready(c)) => Some(c),
+        Err(e) => {
+            report.notice(e);
+            None
+        }
+    };
+    Some(Fetcher::new(Cache::new(dir), common.verbose, creds))
+}
+
 /// Things to repeat at the end of the run, so they aren't lost in the scroll.
 #[derive(Default)]
-struct Report {
+pub(crate) struct Report {
     written: usize,
+    unchanged: usize,
     existing: usize,
     short: usize,
     failed: Vec<String>,
@@ -381,32 +421,37 @@ struct Report {
 }
 
 impl Report {
-    fn notice(&mut self, msg: impl Into<String>) {
+    pub(crate) fn notice(&mut self, msg: impl Into<String>) {
         let msg = msg.into();
         eprintln!("warning: {msg}");
         self.notices.push(msg);
     }
 
-    fn fail(&mut self, num: usize, label: &str, why: impl std::fmt::Display) {
+    pub(crate) fn fail(&mut self, num: usize, label: &str, why: impl std::fmt::Display) {
         eprintln!("[{num}] {label}: {why}");
         self.failed.push(format!("[{num}] {label}: {why}"));
     }
 
-    fn attend(&mut self, num: usize, label: &str, items: Vec<String>) {
+    pub(crate) fn attend(&mut self, num: usize, label: &str, items: Vec<String>) {
         if !items.is_empty() {
             self.attention.push(format!("[{num}] {label}: {}", items.join("; ")));
         }
     }
 
     fn print(&self, dry_run: bool) {
+        self.print_as("track(s)", if dry_run { "would be written" } else { "written" }, "");
+    }
+
+    /// Print the summary; `noun`/`done` describe the main count, e.g. "file(s)"
+    /// "repaired", and `unchanged` the files left as they were.
+    pub(crate) fn print_as(&self, noun: &str, done: &str, unchanged: &str) {
         println!();
         println!("Summary");
         println!("-------");
-        let mut line = format!(
-            "{} track(s) {}",
-            self.written,
-            if dry_run { "would be written" } else { "written" }
-        );
+        let mut line = format!("{} {noun} {done}", self.written);
+        if self.unchanged > 0 {
+            line.push_str(&format!(", {} {unchanged}", self.unchanged));
+        }
         if !self.failed.is_empty() {
             line.push_str(&format!(", {} failed", self.failed.len()));
         }
@@ -445,6 +490,8 @@ struct Resolved {
 enum Matched {
     /// By the entry's recorded artwork.
     Artwork,
+    /// By Apple's album ID in the file (repair mode).
+    AppleId,
     /// By name, to the album of another entry in this recording.
     SameRecording,
     /// By name, to an album in the cache.
@@ -457,8 +504,9 @@ impl Matched {
     /// What the summary should say about the match, if anything.
     fn describe(&self, album: &AlbumInfo) -> Option<String> {
         let how = match self {
-            Matched::Artwork if !album.name_only => return None,
+            Matched::Artwork | Matched::AppleId if !album.name_only => return None,
             Matched::Artwork => "album matched by artwork".to_string(),
+            Matched::AppleId => "album matched by Apple's album ID".to_string(),
             Matched::SameRecording => "album matched by name to another track in this recording".to_string(),
             Matched::Cache => "album matched by name to a cached album".to_string(),
             Matched::Online => format!("album found by name on {}", album.source),
@@ -490,7 +538,7 @@ fn query(entry: &Entry) -> Query<'_> {
 /// identified under the same artist and album name, in this recording or in
 /// the cache.
 fn resolve_albums(
-    cli: &Cli,
+    cli: &Common,
     entries: &[Entry],
     base: &Path,
     fetcher: &mut Fetcher,
@@ -691,7 +739,7 @@ fn build_tags(entry: &Entry, album: Option<&AlbumInfo>, track: Option<&TrackInfo
 
 #[allow(clippy::too_many_arguments)]
 fn ffmpeg_args(
-    cli: &Cli,
+    cli: &SplitArgs,
     video: &Path,
     start: f64,
     duration: f64,
@@ -700,7 +748,7 @@ fn ffmpeg_args(
     out: &Path,
 ) -> Vec<String> {
     let mut a: Vec<String> = vec!["-hide_banner".into(), "-loglevel".into(), "error".into()];
-    a.push(if cli.overwrite { "-y" } else { "-n" }.into());
+    a.push(if cli.common.overwrite { "-y" } else { "-n" }.into());
     // Input seeking is frame-accurate when transcoding audio.
     a.extend(["-ss".into(), format!("{start:.3}"), "-t".into(), format!("{duration:.3}")]);
     a.extend(["-i".into(), video.to_string_lossy().into_owned()]);

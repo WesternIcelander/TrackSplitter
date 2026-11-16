@@ -42,6 +42,47 @@ paths in the JSON are read relative to the JSON file.
 | `-n, --dry-run` | Print the ffmpeg commands without running them |
 | `--ffmpeg <PATH>` | ffmpeg executable to use |
 
+## Repairing existing files
+
+`tracksplitter repair` fills in missing metadata of existing .m4a, .mp3 and
+.flac files, whether or not TrackSplitter made them. Use it after a round
+trip through iTunes Match drops tags, or to complete a library before moving
+it to another music player.
+
+```
+tracksplitter repair <files or folders...> -o <output folder>
+tracksplitter repair <files or folders...> --in-place
+```
+
+- `-o <folder>` writes repaired copies, keeping the folder structure.
+  `--in-place` edits the files themselves. One of the two is required.
+- Only missing values are added. `--overwrite-tags` also replaces values the
+  files already have (except album artist), and replaces the cover if the new
+  one is larger. Title, artist and album are never changed.
+- `-n` shows what would change without writing anything.
+- `--no-lookup` uses only what's already in the cache, without going online.
+
+Each file's album is identified from, in order: the cache (by embedded
+cover, then by name), Apple's album or track ID (stored in files from the
+iTunes Store and iTunes Match), the embedded cover online, or the names,
+using the same rules as for recordings. The cache comes first because it
+holds what TrackSplitter originally found, including ISRC and barcode, which
+Apple doesn't provide. Tags are edited without re-encoding the audio, and tags
+TrackSplitter doesn't know about, such as Apple's IDs, are kept.
+
+### Purchase info
+
+Files bought from the iTunes Store can identify the buyer. Repair removes this
+from .m4a files by default (`--keep-purchase-info` keeps it):
+
+- the `apID` (Apple ID email) and `ownr` (account name) tags
+- the purchase-info box in the audio track (`pinf`, or `sinf` in older iTunes
+  Plus purchases), which holds the buyer's name and an account ID. It's
+  replaced by empty padding of the same size, so nothing else in the file
+  moves. Copy-protected files need this box to play and are left alone.
+
+Apple's catalog IDs (`cnID`, `plID`, `atID`) and the purchase date are kept.
+
 ## Tags
 
 Every file gets title, artist, album and album artist from the JSON file.

@@ -2,6 +2,22 @@
 //! accompanying `*.media.json` description. Requires `ffmpeg` on the PATH (or
 //! passed via `--ffmpeg`).
 
+/// Like println!/eprintln!, but a failed write is ignored. If whatever reads
+/// the output stops early (e.g. `| head`), the run still finishes its work
+/// instead of stopping partway through a file.
+macro_rules! out {
+    ($($t:tt)*) => {{
+        use std::io::Write as _;
+        let _ = writeln!(std::io::stdout(), $($t)*);
+    }};
+}
+macro_rules! err {
+    ($($t:tt)*) => {{
+        use std::io::Write as _;
+        let _ = writeln!(std::io::stderr(), $($t)*);
+    }};
+}
+
 mod artwork;
 mod cache;
 mod lookup;
@@ -174,6 +190,8 @@ struct Common {
     dry_run: bool,
 }
 
+/// Exit codes: 0 on success, 1 if anything failed, 2 for invalid arguments
+/// (clap's standard). See "Exit codes" in the README.
 fn main() -> ExitCode {
     let cli = Cli::parse();
     let result = match cli.command {
@@ -183,7 +201,7 @@ fn main() -> ExitCode {
     match result {
         Ok(()) => ExitCode::SUCCESS,
         Err(e) => {
-            eprintln!("error: {e}");
+            err!("error: {e}");
             ExitCode::FAILURE
         }
     }
@@ -216,7 +234,7 @@ fn run(cli: SplitArgs) -> Result<(), String> {
     });
 
     if rec.entries.is_empty() {
-        println!("No entries in {}", json.display());
+        out!("No entries in {}", json.display());
         return Ok(());
     }
     if !cli.common.dry_run {
@@ -255,7 +273,7 @@ fn run(cli: SplitArgs) -> Result<(), String> {
             continue;
         }
         if duration < cli.min_duration {
-            println!("[{num}] skipped \"{label}\": {duration:.1}s is shorter than --min-duration");
+            out!("[{num}] skipped \"{label}\": {duration:.1}s is shorter than --min-duration");
             report.short += 1;
             continue;
         }
@@ -268,7 +286,7 @@ fn run(cli: SplitArgs) -> Result<(), String> {
         );
         let out_path = out_dir.join(file_name);
         if out_path.exists() && !cli.common.overwrite && !cli.common.dry_run {
-            println!("[{num}] exists, skipping (use -y to overwrite): {}", out_path.display());
+            out!("[{num}] exists, skipping (use -y to overwrite): {}", out_path.display());
             report.existing += 1;
             continue;
         }
@@ -339,17 +357,17 @@ fn run(cli: SplitArgs) -> Result<(), String> {
         }
         notes.extend(attention.iter().cloned());
         let track_note = if notes.is_empty() { String::new() } else { format!(" [{}]", notes.join("; ")) };
-        println!(
+        out!(
             "[{num}] {} -> {} ({}){track_note}",
             fmt_time(start),
             fmt_time(end),
             out_path.display()
         );
         if cli.common.dry_run {
-            println!("     {} {}", cli.ffmpeg.display(), shell_join(&args));
+            out!("     {} {}", cli.ffmpeg.display(), shell_join(&args));
             if !freeform.is_empty() {
                 let list: Vec<String> = freeform.iter().map(|(k, v)| format!("{k}={v}")).collect();
-                println!("     then add to the .m4a: {}", list.join(", "));
+                out!("     then add to the .m4a: {}", list.join(", "));
             }
             report.attend(num, &label, attention);
             report.written += 1;
@@ -362,13 +380,13 @@ fn run(cli: SplitArgs) -> Result<(), String> {
             .status()
             .map_err(|e| format!("failed to run {}: {e} (is ffmpeg installed?)", cli.ffmpeg.display()))?;
         if !status.success() {
-            eprintln!("[{num}] ffmpeg failed ({status})");
+            err!("[{num}] ffmpeg failed ({status})");
             report.fail(num, &label, format!("ffmpeg failed ({status})"));
             continue;
         }
         if !freeform.is_empty() {
             if let Err(e) = m4a::write_freeform(&out_path, &freeform) {
-                eprintln!("[{num}] warning: {e}");
+                err!("[{num}] warning: {e}");
                 attention.push(format!("{e}; ISRC/label/barcode not saved"));
             }
         }
@@ -401,7 +419,7 @@ fn make_fetcher(common: &Common, report: &mut Report) -> Option<Fetcher> {
         }
         Ok(spotify::Status::Empty(p)) => {
             if common.verbose {
-                println!("spotify: no credentials in {}", p.display());
+                out!("spotify: no credentials in {}", p.display());
             }
             None
         }
@@ -442,12 +460,12 @@ pub(crate) struct Report {
 impl Report {
     pub(crate) fn notice(&mut self, msg: impl Into<String>) {
         let msg = msg.into();
-        eprintln!("warning: {msg}");
+        err!("warning: {msg}");
         self.notices.push(msg);
     }
 
     pub(crate) fn fail(&mut self, num: usize, label: &str, why: impl std::fmt::Display) {
-        eprintln!("[{num}] {label}: {why}");
+        err!("[{num}] {label}: {why}");
         self.failed.push(format!("[{num}] {label}: {why}"));
     }
 
@@ -464,9 +482,9 @@ impl Report {
     /// Print the summary; `noun`/`done` describe the main count, e.g. "file(s)"
     /// "repaired", and `unchanged` the files left as they were.
     pub(crate) fn print_as(&self, noun: &str, done: &str, unchanged: &str) {
-        println!();
-        println!("Summary");
-        println!("-------");
+        out!();
+        out!("Summary");
+        out!("-------");
         let mut line = format!("{} {noun} {done}", self.written);
         if self.unchanged > 0 {
             line.push_str(&format!(", {} {unchanged}", self.unchanged));
@@ -480,13 +498,13 @@ impl Report {
         if self.short > 0 {
             line.push_str(&format!(", {} skipped as shorter than --min-duration", self.short));
         }
-        println!("{line}");
+        out!("{line}");
         let section = |title: &str, items: &[String]| {
             if !items.is_empty() {
-                println!();
-                println!("{title} ({}):", items.len());
+                out!();
+                out!("{title} ({}):", items.len());
                 for item in items {
-                    println!("  {item}");
+                    out!("  {item}");
                 }
             }
         };
@@ -494,7 +512,7 @@ impl Report {
         section("Check these tracks", &self.attention);
         section("Notices", &self.notices);
         if self.failed.is_empty() && self.attention.is_empty() && self.notices.is_empty() {
-            println!("Nothing needs attention.");
+            out!("Nothing needs attention.");
         }
     }
 }
@@ -565,7 +583,7 @@ fn resolve_albums(
     let mut by_art: HashMap<PathBuf, Result<Rc<AlbumInfo>, String>> = HashMap::new();
     let mut by_name: HashMap<String, Rc<AlbumInfo>> = HashMap::new();
     let mut missing = 0;
-    println!("album cache: {}", fetcher.cache().dir().display());
+    out!("album cache: {}", fetcher.cache().dir().display());
 
     let recorded = |e: &Entry| e.artwork.as_ref().map(|a| base.join(a)).filter(|p| p.is_file());
 
@@ -584,21 +602,21 @@ fn resolve_albums(
             match fetcher.cached(&recorded, &q) {
                 Some(a) => Outcome::Found { album: Box::new(a), cached: true },
                 None => {
-                    println!("album: {label}: would search online");
+                    out!("album: {label}: would search online");
                     by_art.insert(recorded, Err("not in the cache; a real run would search online".into()));
                     continue;
                 }
             }
         } else {
             if cli.refresh_lookup || fetcher.cached(&recorded, &q).is_none() {
-                println!("album: {label}: searching...");
+                out!("album: {label}: searching...");
             }
             fetcher.lookup(&recorded, &q, cli.refresh_lookup)
         };
 
         match outcome {
             Outcome::Found { album, cached } => {
-                println!(
+                out!(
                     "album: {label}: {} ({}, {})",
                     if cached { "cached" } else { "found" },
                     album.source,
@@ -609,7 +627,7 @@ fn resolve_albums(
                 by_art.insert(recorded, Ok(album));
             }
             Outcome::NotFound { reason } => {
-                println!("album: {label}: {reason}");
+                out!("album: {label}: {reason}");
                 by_art.insert(recorded, Err(reason));
                 missing += 1;
             }
@@ -648,7 +666,7 @@ fn resolve_albums(
                 .or_insert_with(|| {
                     let a = fetcher.cached_by_name(&q).map(Rc::new);
                     if let Some(a) = &a {
-                        println!(
+                        out!(
                             "album: {}: cached ({}, {}), matched by name",
                             album_label(entry),
                             a.source,
@@ -666,14 +684,14 @@ fn resolve_albums(
 
         let label = format!("{} - {}", album_label(entry), entry.title.trim());
         if cli.dry_run {
-            println!("album: {label}: no artwork recorded; would search by name online");
+            out!("album: {label}: no artwork recorded; would search by name online");
             result.push(Err("not in the cache; a real run would search by name online".into()));
             continue;
         }
-        println!("album: {label}: no artwork recorded; searching by name...");
+        out!("album: {label}: no artwork recorded; searching by name...");
         match fetcher.lookup_by_name(&q, cli.refresh_lookup) {
             Outcome::Found { album, cached } => {
-                println!(
+                out!(
                     "album: {label}: {} ({}, {}){}",
                     if cached { "cached" } else { "found" },
                     album.source,
@@ -685,7 +703,7 @@ fn resolve_albums(
                 result.push(Ok(Resolved { album, matched: Matched::Online }));
             }
             Outcome::NotFound { reason } => {
-                println!("album: {label}: {reason}");
+                out!("album: {label}: {reason}");
                 missing += 1;
                 // Other tracks of the same album may still match by their own title.
                 result.push(Err(reason));
@@ -694,7 +712,7 @@ fn resolve_albums(
     }
 
     if missing > 0 {
-        println!("album: {missing} album(s) not identified; their tracks keep the recorded tags and artwork");
+        out!("album: {missing} album(s) not identified; their tracks keep the recorded tags and artwork");
     }
     result
 }

@@ -85,6 +85,33 @@ from .m4a files by default (`--keep-purchase-info` keeps it):
 
 Apple's catalog IDs (`cnID`, `plID`, `atID`) and the purchase date are kept.
 
+## Exit codes
+
+TrackSplitter never asks for input, so it can run unattended. Progress and
+the summary go to stdout; warnings and errors go to stderr.
+
+| Code | Meaning |
+|---|---|
+| 0 | Success. Includes dry runs, files skipped because they already exist, albums that couldn't be identified, and anything else listed under "Check these tracks" or "Notices" in the summary. `--help` and `--version` also exit with 0. |
+| 1 | Something failed. The other tracks or files are still processed, and the summary lists what failed. |
+| 2 | Invalid command line: an unknown option, a bad value, or a missing argument. Nothing is processed. |
+
+Exit code 1 when splitting:
+
+- the JSON file can't be read or parsed, or the recording it names is missing
+- the output folder can't be created
+- ffmpeg can't be started
+- ffmpeg fails for a track, or a track has missing or invalid start/end times
+
+Exit code 1 when repairing:
+
+- a path doesn't exist, or a file given directly isn't .m4a, .mp3 or .flac
+- no audio files are found
+- a file's tags can't be read or written, or a copy can't be made
+
+If the process is stopped from outside, the usual codes apply, for example
+130 after Ctrl-C.
+
 ## Tags
 
 Every file gets title, artist, album and album artist from the JSON file.

@@ -204,7 +204,7 @@ impl Fetcher {
                 let ext = if format == ImageFormat::Png { "png" } else { "jpg" };
                 match self.cache.save_artwork(&album.key, ext, &bytes) {
                     Ok(file) => album.artwork = Some(ArtworkInfo { file, width: img.width(), height: img.height() }),
-                    Err(e) => eprintln!("warning: {e}"),
+                    Err(e) => err!("warning: {e}"),
                 }
             }
             Err(e) => self.log(&format!("iTunes: cover download failed: {e}")),
@@ -381,7 +381,7 @@ impl Fetcher {
                         Ok(file) => {
                             album.artwork = Some(ArtworkInfo { file, width: full.width(), height: full.height() })
                         }
-                        Err(e) => eprintln!("warning: {e}"),
+                        Err(e) => err!("warning: {e}"),
                     }
                 }
             }
@@ -395,10 +395,10 @@ impl Fetcher {
     fn save(&mut self, mut album: AlbumInfo, lookup_key: &str, q: &Query) -> Outcome {
         album.aliases.push(alias(q));
         if let Err(e) = self.cache.save_album(&mut album) {
-            eprintln!("warning: {e}");
+            err!("warning: {e}");
         }
         if let Err(e) = self.cache.save_lookup(lookup_key, Some(&album.key), &alias(q), self.spotify.is_some()) {
-            eprintln!("warning: {e}");
+            err!("warning: {e}");
         }
         Outcome::Found { album: Box::new(album), cached: false }
     }
@@ -504,7 +504,7 @@ impl Fetcher {
                                     album.artwork =
                                         Some(ArtworkInfo { file, width: img.width(), height: img.height() })
                                 }
-                                Err(e) => eprintln!("warning: {e}"),
+                                Err(e) => err!("warning: {e}"),
                             }
                         }
                         Err(e) => self.log(&format!("{label}: cover download failed: {e}")),
@@ -636,7 +636,7 @@ impl Fetcher {
         let ext = if format == ImageFormat::Png { "png" } else { "jpg" };
         match self.cache.save_artwork(&album.key, ext, &bytes) {
             Ok(file) => album.artwork = Some(ArtworkInfo { file, width: img.width(), height: img.height() }),
-            Err(e) => eprintln!("warning: {e}"),
+            Err(e) => err!("warning: {e}"),
         }
     }
 
@@ -690,7 +690,7 @@ impl Fetcher {
 
     fn log(&self, msg: &str) {
         if self.verbose {
-            println!("      {msg}");
+            out!("      {msg}");
         }
     }
 
@@ -1216,7 +1216,7 @@ mod tests {
             duration: None,
         };
         let album = f.spotify_lookup(&q, Some(&reference)).unwrap().expect("no match");
-        println!("{} {} - {}: {:?}", album.key, album.artist, album.title, album.artwork);
+        out!("{} {} - {}: {:?}", album.key, album.artist, album.title, album.artwork);
         assert!(album.find_track(q.title, None).is_some());
         assert!(album.artwork.is_some_and(|a| a.width > reference.width()));
 
@@ -1242,7 +1242,7 @@ mod tests {
             let cand = found.first().expect("no candidates");
             let album = f.details(cand, "Possum Springs").expect("details failed");
             let track = album.find_track("Possum Springs", None);
-            println!(
+            out!(
                 "{}: {} - {}: {} discs, {} tracks, Possum Springs = {:?}",
                 album.source, album.artist, album.title, album.disc_count(), album.tracks.len(),
                 track.map(|t| (t.disc, t.number, album.track_count(t.disc)))

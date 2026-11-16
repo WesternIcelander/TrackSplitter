@@ -158,7 +158,7 @@ pub fn run(args: RepairArgs) -> Result<(), String> {
         common.artwork_max_size,
     );
     if let Some(f) = &fetcher {
-        println!("album cache: {}", f.cache().dir().display());
+        out!("album cache: {}", f.cache().dir().display());
     }
 
     let mut ident = Identifier::default();
@@ -275,12 +275,12 @@ pub fn run(args: RepairArgs) -> Result<(), String> {
         let verb = if common.dry_run { "would change:" } else { "changed:" };
         let shown = if copying { format!("{} -> {}", src.display(), dest.display()) } else { label.clone() };
         if what.is_empty() {
-            println!("[{num}] {shown}: nothing to add");
+            out!("[{num}] {shown}: nothing to add");
         } else {
-            println!("[{num}] {shown}: {verb} {}", what.join(", "));
+            out!("[{num}] {shown}: {verb} {}", what.join(", "));
         }
         for a in &attention {
-            println!("      {a}");
+            out!("      {a}");
         }
 
         if common.dry_run {
@@ -295,7 +295,8 @@ pub fn run(args: RepairArgs) -> Result<(), String> {
 
         if copying {
             if dest.exists() && !common.overwrite {
-                report.fail(num, &label, format!("{} exists (use -y to overwrite)", dest.display()));
+                out!("[{num}] {} exists, skipping (use -y to overwrite)", dest.display());
+                report.existing += 1;
                 continue;
             }
             if let Some(dir) = dest.parent() {
@@ -849,7 +850,7 @@ mod tests {
                 _ => &["-c:a", "flac"],
             };
             if !ffmpeg(&[codec, &tags].concat(), &path) {
-                eprintln!("ffmpeg not available; skipping");
+                err!("ffmpeg not available; skipping");
                 return;
             }
             if ext == "m4a" {
@@ -886,7 +887,7 @@ mod tests {
         std::fs::create_dir_all(&dir).unwrap();
         let path = dir.join("p.m4a");
         if !ffmpeg(&["-c:a", "aac", "-metadata", "title=Song", "-metadata", "artist=Band"], &path) {
-            eprintln!("ffmpeg not available; skipping");
+            err!("ffmpeg not available; skipping");
             return;
         }
         let mut t = mp4ameta::Tag::read_from_path(&path).unwrap();

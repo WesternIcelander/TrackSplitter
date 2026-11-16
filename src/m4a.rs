@@ -179,7 +179,7 @@ mod tests {
             .arg(&out)
             .status();
         if !made.is_ok_and(|s| s.success()) {
-            eprintln!("ffmpeg not available; skipping");
+            err!("ffmpeg not available; skipping");
             return;
         }
         let before = Tag::read_from_path(&out).unwrap();

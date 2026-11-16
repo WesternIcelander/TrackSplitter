@@ -197,6 +197,33 @@ struct Common {
     dry_run: bool,
 }
 
+/// The summary's sections: each track on its own line, with each of its
+/// problems on a line below it, indented two more spaces.
+fn summary_lines(
+    failed: &[(String, Vec<String>)],
+    attention: &[(String, Vec<String>)],
+    notices: &[String],
+) -> Vec<String> {
+    let mut lines = Vec::new();
+    for (title, tracks) in [("Failed", failed), ("Check these tracks", attention)] {
+        if tracks.is_empty() {
+            continue;
+        }
+        lines.push(String::new());
+        lines.push(format!("{title} ({}):", tracks.len()));
+        for (track, problems) in tracks {
+            lines.push(format!("  {track}"));
+            lines.extend(problems.iter().map(|p| format!("    {p}")));
+        }
+    }
+    if !notices.is_empty() {
+        lines.push(String::new());
+        lines.push(format!("Notices ({}):", notices.len()));
+        lines.extend(notices.iter().map(|n| format!("  {n}")));
+    }
+    lines
+}
+
 /// Exit codes: 0 on success, 1 if anything failed, 2 for invalid arguments
 /// (clap's standard). See "Exit codes" in the README.
 fn main() -> ExitCode {
@@ -476,8 +503,9 @@ pub(crate) struct Report {
     unchanged: usize,
     existing: usize,
     short: usize,
-    failed: Vec<String>,
-    attention: Vec<String>,
+    /// Tracks that failed or need checking: "[num] label", and its problems.
+    failed: Vec<(String, Vec<String>)>,
+    attention: Vec<(String, Vec<String>)>,
     notices: Vec<String>,
 }
 
@@ -490,12 +518,12 @@ impl Report {
 
     pub(crate) fn fail(&mut self, num: usize, label: &str, why: impl std::fmt::Display) {
         err!("[{num}] {label}: {why}");
-        self.failed.push(format!("[{num}] {label}: {why}"));
+        self.failed.push((format!("[{num}] {label}"), vec![why.to_string()]));
     }
 
     pub(crate) fn attend(&mut self, num: usize, label: &str, items: Vec<String>) {
         if !items.is_empty() {
-            self.attention.push(format!("[{num}] {label}: {}", items.join("; ")));
+            self.attention.push((format!("[{num}] {label}"), items));
         }
     }
 
@@ -523,18 +551,9 @@ impl Report {
             line.push_str(&format!(", {} skipped as shorter than --min-duration", self.short));
         }
         out!("{line}");
-        let section = |title: &str, items: &[String]| {
-            if !items.is_empty() {
-                out!();
-                out!("{title} ({}):", items.len());
-                for item in items {
-                    out!("  {item}");
-                }
-            }
-        };
-        section("Failed", &self.failed);
-        section("Check these tracks", &self.attention);
-        section("Notices", &self.notices);
+        for line in summary_lines(&self.failed, &self.attention, &self.notices) {
+            out!("{line}");
+        }
         if self.failed.is_empty() && self.attention.is_empty() && self.notices.is_empty() {
             out!("Nothing needs attention.");
         }
@@ -930,6 +949,22 @@ mod tests {
 #[cfg(test)]
 mod tag_tests {
     use super::*;
+
+    #[test]
+    fn summary_lists_problems_below_each_track() {
+        let failed = vec![("[2] A - B".to_string(), vec!["ffmpeg failed".to_string()])];
+        let attention = vec![(
+            "[5] C - D".to_string(),
+            vec!["no artwork recorded".to_string(), "the audio drops out at 1:33.22 (68 ms)".to_string()],
+        )];
+        let notices = vec!["Spotify isn't set up".to_string()];
+        assert_eq!(
+            summary_lines(&failed, &attention, &notices).join("\n"),
+            "\nFailed (1):\n  [2] A - B\n    ffmpeg failed\n\
+             \nCheck these tracks (1):\n  [5] C - D\n    no artwork recorded\n    the audio drops out at 1:33.22 (68 ms)\n\
+             \nNotices (1):\n  Spotify isn't set up"
+        );
+    }
     use cache::DiscInfo;
 
     fn entry() -> Entry {

@@ -1,0 +1,341 @@
+//! On-disk cache of album lookups, shared by all recordings.
+//!
+//! Layout (under `~/.cache/tracksplitter`, or `%USERPROFILE%\.cache\tracksplitter`):
+//!
+//! ```text
+//! albums/<source>-<id>.json   full album metadata, including every track
+//! artwork/<source>-<id>.jpg   full-size cover
+//! lookups/<checksum>.json     recorded artwork checksum -> album key (or a miss)
+//! ```
+
+use serde::{Deserialize, Serialize};
+use std::path::{Path, PathBuf};
+use std::time::{SystemTime, UNIX_EPOCH};
+
+/// How long a failed lookup is remembered before searching again.
+const MISS_TTL_SECS: u64 = 30 * 24 * 60 * 60;
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct AlbumInfo {
+    /// Cache key, e.g. "itunes-1465490842".
+    pub key: String,
+    /// Where the data came from: "iTunes", "Deezer" or "MusicBrainz".
+    pub source: String,
+    pub id: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub url: Option<String>,
+    pub title: String,
+    pub artist: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub release_date: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub genre: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub copyright: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub label: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub barcode: Option<String>,
+    pub discs: Vec<DiscInfo>,
+    pub tracks: Vec<TrackInfo>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub artwork: Option<ArtworkInfo>,
+    /// 16x16 RGB thumbnail of the cover (hex), used to verify recorded artwork offline.
+    pub fingerprint: String,
+    /// Normalized "artist|album" names this album has been found under.
+    #[serde(default)]
+    pub aliases: Vec<String>,
+    /// Unix time of the online lookup.
+    pub fetched_at: u64,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct DiscInfo {
+    pub number: u32,
+    pub track_count: u32,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct TrackInfo {
+    pub disc: u32,
+    pub number: u32,
+    pub title: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub artist: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub isrc: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub duration_ms: Option<u64>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct ArtworkInfo {
+    /// File name inside the cache's `artwork/` directory.
+    pub file: String,
+    pub width: u32,
+    pub height: u32,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct LookupRecord {
+    /// Album key, or None when nothing matched.
+    pub album: Option<String>,
+    /// What was searched for (for people reading the cache).
+    pub query: String,
+    pub checked_at: u64,
+}
+
+impl LookupRecord {
+    pub fn is_fresh_miss(&self) -> bool {
+        self.album.is_none() && now().saturating_sub(self.checked_at) < MISS_TTL_SECS
+    }
+}
+
+impl AlbumInfo {
+    pub fn disc_count(&self) -> u32 {
+        self.discs.len().max(1) as u32
+    }
+
+    /// Number of tracks on the given disc.
+    pub fn track_count(&self, disc: u32) -> Option<u32> {
+        self.discs
+            .iter()
+            .find(|d| d.number == disc)
+            .map(|d| d.track_count)
+            .filter(|&n| n > 0)
+    }
+
+    /// Find a track by title. When several tracks share a title, the one whose
+    /// length is closest to `duration_secs` wins.
+    pub fn find_track(&self, title: &str, duration_secs: Option<f64>) -> Option<&TrackInfo> {
+        let rules: [fn(&str) -> String; 3] = [
+            |s| normalize(s),
+            |s| normalize(&strip_brackets(s)),
+            // "Song - Remastered 2011" -> "Song"
+            |s| normalize(&strip_brackets(s.split(" - ").next().unwrap_or(s))),
+        ];
+        for rule in rules {
+            let want = rule(title);
+            if want.is_empty() {
+                continue;
+            }
+            let matches: Vec<&TrackInfo> =
+                self.tracks.iter().filter(|t| rule(&t.title) == want).collect();
+            if matches.is_empty() {
+                continue;
+            }
+            return match duration_secs {
+                Some(d) => matches.into_iter().min_by_key(|t| {
+                    t.duration_ms.map_or(u64::MAX, |ms| (ms as f64 - d * 1000.0).abs() as u64)
+                }),
+                None => matches.into_iter().next(),
+            };
+        }
+        None
+    }
+}
+
+pub struct Cache {
+    dir: PathBuf,
+}
+
+impl Cache {
+    pub fn new(dir: PathBuf) -> Self {
+        Cache { dir }
+    }
+
+    /// `~/.cache/tracksplitter` (macOS/Linux) or `%USERPROFILE%\.cache\tracksplitter` (Windows).
+    pub fn default_dir() -> Option<PathBuf> {
+        let home = if cfg!(windows) {
+            std::env::var_os("USERPROFILE")
+        } else {
+            std::env::var_os("HOME")
+        };
+        home.filter(|h| !h.is_empty())
+            .map(|h| PathBuf::from(h).join(".cache").join("tracksplitter"))
+    }
+
+    pub fn dir(&self) -> &Path {
+        &self.dir
+    }
+
+    pub fn lookup(&self, checksum: &str) -> Option<LookupRecord> {
+        read_json(&self.dir.join("lookups").join(format!("{checksum}.json")))
+    }
+
+    pub fn save_lookup(&self, checksum: &str, album: Option<&str>, query: &str) -> Result<(), String> {
+        let rec = LookupRecord { album: album.map(str::to_string), query: query.to_string(), checked_at: now() };
+        write_json(&self.dir.join("lookups").join(format!("{checksum}.json")), &rec)
+    }
+
+    pub fn album(&self, key: &str) -> Option<AlbumInfo> {
+        read_json(&self.dir.join("albums").join(format!("{key}.json")))
+    }
+
+    pub fn albums(&self) -> Vec<AlbumInfo> {
+        let Ok(rd) = std::fs::read_dir(self.dir.join("albums")) else {
+            return Vec::new();
+        };
+        rd.filter_map(Result::ok)
+            .filter(|e| e.path().extension().is_some_and(|x| x == "json"))
+            .filter_map(|e| read_json(&e.path()))
+            .collect()
+    }
+
+    /// Save an album, keeping aliases from an earlier save.
+    pub fn save_album(&self, album: &mut AlbumInfo) -> Result<(), String> {
+        if let Some(old) = self.album(&album.key) {
+            for a in old.aliases {
+                if !album.aliases.contains(&a) {
+                    album.aliases.push(a);
+                }
+            }
+        }
+        write_json(&self.dir.join("albums").join(format!("{}.json", album.key)), album)
+    }
+
+    pub fn artwork_path(&self, album: &AlbumInfo) -> Option<PathBuf> {
+        let p = self.dir.join("artwork").join(&album.artwork.as_ref()?.file);
+        p.is_file().then_some(p)
+    }
+
+    /// Store a cover; returns its file name inside `artwork/`.
+    pub fn save_artwork(&self, key: &str, ext: &str, bytes: &[u8]) -> Result<String, String> {
+        let file = format!("{key}.{ext}");
+        write_atomic(&self.dir.join("artwork").join(&file), bytes)?;
+        Ok(file)
+    }
+}
+
+pub fn now() -> u64 {
+    SystemTime::now().duration_since(UNIX_EPOCH).map_or(0, |d| d.as_secs())
+}
+
+/// FNV-1a 64-bit; stable across platforms and Rust versions.
+pub fn checksum(bytes: &[u8]) -> String {
+    let mut h: u64 = 0xcbf29ce484222325;
+    for &b in bytes {
+        h ^= b as u64;
+        h = h.wrapping_mul(0x100000001b3);
+    }
+    format!("{h:016x}")
+}
+
+/// Lowercase alphanumeric words separated by single spaces.
+pub fn normalize(s: &str) -> String {
+    s.to_lowercase()
+        .split(|c: char| !c.is_alphanumeric())
+        .filter(|t| !t.is_empty())
+        .collect::<Vec<_>>()
+        .join(" ")
+}
+
+/// "Night in the Woods (Original Soundtrack, Vol. 1) [At the End]" -> "Night in the Woods"
+pub fn strip_brackets(s: &str) -> String {
+    let mut out = String::new();
+    let mut depth = 0i32;
+    for c in s.chars() {
+        match c {
+            '(' | '[' | '{' => depth += 1,
+            ')' | ']' | '}' => depth = (depth - 1).max(0),
+            c if depth == 0 => out.push(c),
+            _ => {}
+        }
+    }
+    let out = out.split_whitespace().collect::<Vec<_>>().join(" ");
+    let out = out.trim_end_matches([' ', '-', '–']).to_string();
+    if out.is_empty() { s.trim().to_string() } else { out }
+}
+
+fn read_json<T: for<'de> Deserialize<'de>>(path: &Path) -> Option<T> {
+    serde_json::from_slice(&std::fs::read(path).ok()?).ok()
+}
+
+fn write_json<T: Serialize>(path: &Path, value: &T) -> Result<(), String> {
+    let bytes = serde_json::to_vec_pretty(value).map_err(|e| e.to_string())?;
+    write_atomic(path, &bytes)
+}
+
+/// Write to a temporary file and rename, so readers never see a partial file.
+fn write_atomic(path: &Path, bytes: &[u8]) -> Result<(), String> {
+    let dir = path.parent().unwrap_or(Path::new("."));
+    std::fs::create_dir_all(dir).map_err(|e| format!("cannot create {}: {e}", dir.display()))?;
+    let tmp = path.with_extension(format!("tmp{}", std::process::id()));
+    std::fs::write(&tmp, bytes).map_err(|e| format!("cannot write {}: {e}", tmp.display()))?;
+    std::fs::rename(&tmp, path).map_err(|e| {
+        let _ = std::fs::remove_file(&tmp);
+        format!("cannot write {}: {e}", path.display())
+    })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn album(tracks: &[(u32, u32, &str, Option<u64>)]) -> AlbumInfo {
+        AlbumInfo {
+            key: "test-1".into(),
+            source: "test".into(),
+            id: "1".into(),
+            url: None,
+            title: "A".into(),
+            artist: "B".into(),
+            release_date: None,
+            genre: None,
+            copyright: None,
+            label: None,
+            barcode: None,
+            discs: vec![DiscInfo { number: 1, track_count: 3 }],
+            tracks: tracks
+                .iter()
+                .map(|&(disc, number, title, duration_ms)| TrackInfo {
+                    disc,
+                    number,
+                    title: title.into(),
+                    artist: None,
+                    isrc: None,
+                    duration_ms,
+                })
+                .collect(),
+            artwork: None,
+            fingerprint: String::new(),
+            aliases: vec![],
+            fetched_at: 0,
+        }
+    }
+
+    #[test]
+    fn finds_tracks_by_title() {
+        let a = album(&[
+            (1, 1, "Skipping Stones", None),
+            (1, 2, "Possum Springs (Remastered)", None),
+            (1, 3, "Intro - 2011 Mix", None),
+        ]);
+        assert_eq!(a.find_track("skipping stones", None).unwrap().number, 1);
+        assert_eq!(a.find_track("Possum Springs", None).unwrap().number, 2);
+        assert_eq!(a.find_track("Intro", None).unwrap().number, 3);
+        assert!(a.find_track("Unknown", None).is_none());
+    }
+
+    #[test]
+    fn duplicate_titles_use_duration() {
+        let a = album(&[(1, 1, "Theme", Some(60_000)), (2, 1, "Theme", Some(200_000))]);
+        assert_eq!(a.find_track("Theme", Some(195.0)).unwrap().disc, 2);
+        assert_eq!(a.find_track("Theme", Some(58.0)).unwrap().disc, 1);
+    }
+
+    #[test]
+    fn checksum_is_stable() {
+        assert_eq!(checksum(b""), "cbf29ce484222325");
+        assert_eq!(checksum(b"a"), "af63dc4c8601ec8c");
+    }
+
+    #[test]
+    fn strips_brackets() {
+        assert_eq!(
+            strip_brackets("Night in the Woods (Original Soundtrack, Vol. 1) [At the End of Everything]"),
+            "Night in the Woods"
+        );
+        assert_eq!(strip_brackets("(untitled)"), "(untitled)");
+    }
+}

@@ -33,6 +33,60 @@ paths in the JSON are read relative to the JSON file.
 | `-b, --bitrate <RATE>` | Bitrate for m4a/mp3 (default `256k`) |
 | `--min-duration <SECS>` | Skip entries shorter than this (for example, partial tracks) |
 | `--no-artwork` | Don't embed artwork |
+| `-l, --lookup` | Look up album metadata and full-size artwork online (see below) |
+| `--refresh-lookup` | Like `--lookup`, but ignore cached results |
+| `--cache-dir <DIR>` | Use a different cache directory |
+| `-v, --verbose` | Show each album candidate that was checked |
 | `-y, --overwrite` | Overwrite existing files (by default they are skipped) |
 | `-n, --dry-run` | Print the ffmpeg commands without running them |
 | `--ffmpeg <PATH>` | ffmpeg executable to use |
+
+## Tags
+
+Every file gets title, artist, album and album artist from the JSON file.
+
+With `--lookup`, TrackSplitter identifies each album online and adds what it
+finds:
+
+- track number and the number of tracks on the disc (`22/62`)
+- disc number and disc count, only when the album has more than one disc
+- release date, genre, copyright, label and ISRC, when the source has them
+- album artist, if the player didn't supply one
+- the full-size cover in place of the recorded artwork
+
+A value is only written when it's known. Without `--lookup`, or when an album
+can't be identified, tracks get no track number at all rather than a guessed
+one. WAV files get no tags.
+
+## How albums are identified
+
+The artwork captured with a recording comes from the system's media player API
+and is often small (for example 300×300). TrackSplitter searches iTunes, then
+Deezer, then MusicBrainz / Cover Art Archive, and accepts an album only if its
+cover looks the same as the recorded artwork. A different edition or an
+unrelated album with the same name is rejected. When several editions share a
+cover, it prefers one whose track list includes the track.
+
+The only data sent to these services is the artist and album name.
+
+## Cache
+
+Lookups are cached in `~/.cache/tracksplitter` on macOS and Linux and in
+`%USERPROFILE%\.cache\tracksplitter` on Windows, and are shared by all
+recordings:
+
+```
+albums/<source>-<id>.json   album metadata, including the full track list
+artwork/<source>-<id>.jpg   full-size cover
+lookups/<checksum>.json     which album a recorded artwork image belongs to
+```
+
+Once an album is cached, any other track from it, in any recording, is tagged
+without going online. That includes the same album captured from a different
+player: it's matched by name and checked against the cached cover.
+
+Albums that couldn't be identified aren't searched again for 30 days unless you
+pass `--refresh-lookup`. Delete the directory to clear the cache.
+
+Full-size covers can be several megabytes (iTunes serves up to 3000×3000), and
+that size is added to every track file that embeds them.

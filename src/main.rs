@@ -2,8 +2,14 @@
 //! accompanying `*.media.json` description. Requires `ffmpeg` on the PATH (or
 //! passed via `--ffmpeg`).
 
+mod cache;
+mod lookup;
+
 use clap::{Parser, ValueEnum};
 use serde::Deserialize;
+use cache::{AlbumInfo, Cache, TrackInfo};
+use lookup::{Fetcher, Outcome, Query};
+use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 use std::process::{Command, ExitCode, Stdio};
 
@@ -57,6 +63,9 @@ impl Format {
     fn supports_artwork(self) -> bool {
         !matches!(self, Format::Wav)
     }
+    fn supports_tags(self) -> bool {
+        !matches!(self, Format::Wav)
+    }
 }
 
 #[derive(Parser, Debug)]
@@ -84,6 +93,25 @@ struct Cli {
     /// Don't embed artwork
     #[arg(long)]
     no_artwork: bool,
+
+    /// Identify each album online (iTunes, Deezer, MusicBrainz) using the recorded
+    /// artwork, then add track/disc numbers, release date, genre, etc. and embed
+    /// the full-size cover. Results are cached and shared between recordings.
+    #[arg(short, long)]
+    lookup: bool,
+
+    /// Like --lookup, but ignore cached results and search again
+    #[arg(long)]
+    refresh_lookup: bool,
+
+    /// Cache directory [default: ~/.cache/tracksplitter, or
+    /// %USERPROFILE%\.cache\tracksplitter on Windows]
+    #[arg(long)]
+    cache_dir: Option<PathBuf>,
+
+    /// Show each album candidate that was checked during --lookup
+    #[arg(short, long)]
+    verbose: bool,
 
     /// Overwrite existing output files
     #[arg(short = 'y', long)]
@@ -144,6 +172,19 @@ fn run(cli: Cli) -> Result<(), String> {
             .map_err(|e| format!("cannot create {}: {e}", out_dir.display()))?;
     }
 
+    let (albums, cache) = if cli.lookup || cli.refresh_lookup {
+        let dir = cli
+            .cache_dir
+            .clone()
+            .or_else(Cache::default_dir)
+            .ok_or("cannot find your home directory for the cache; pass --cache-dir")?;
+        let mut fetcher = Fetcher::new(Cache::new(dir), cli.verbose);
+        let albums = resolve_albums(&cli, &rec.entries, &base, &mut fetcher);
+        (albums, Some(fetcher))
+    } else {
+        (HashMap::new(), None)
+    };
+
     let width = rec.entries.len().to_string().len().max(2);
     let mut failures = 0;
     for (i, entry) in rec.entries.iter().enumerate() {
@@ -180,21 +221,43 @@ fn run(cli: Cli) -> Result<(), String> {
             continue;
         }
 
+        let recorded_art = entry.artwork.as_ref().map(|a| base.join(a)).filter(|p| {
+            let ok = p.is_file();
+            if !ok {
+                eprintln!("[{num}] warning: artwork not found: {}", p.display());
+            }
+            ok
+        });
+        let album = recorded_art.as_ref().and_then(|p| albums.get(p));
+        let track = album.and_then(|a| a.find_track(&entry.title, Some(duration)));
+
         let artwork = if cli.no_artwork || !cli.format.supports_artwork() {
             None
         } else {
-            entry.artwork.as_ref().map(|a| base.join(a)).filter(|p| {
-                let ok = p.is_file();
-                if !ok {
-                    eprintln!("[{num}] warning: artwork not found: {}", p.display());
-                }
-                ok
-            })
+            album
+                .zip(cache.as_ref())
+                .and_then(|(a, f)| f.cache().artwork_path(a))
+                .or(recorded_art)
         };
 
-        let args = ffmpeg_args(&cli, &video, start, duration, entry, num, rec.entries.len(), artwork.as_deref(), &out_path);
+        let tags = if cli.format.supports_tags() { build_tags(entry, album, track) } else { Vec::new() };
+        let args = ffmpeg_args(&cli, &video, start, duration, &tags, artwork.as_deref(), &out_path);
+        let track_note = match (album, track) {
+            (Some(a), Some(t)) => {
+                let mut n = format!("track {}", t.number);
+                if let Some(total) = a.track_count(t.disc) {
+                    n.push_str(&format!("/{total}"));
+                }
+                if a.disc_count() > 1 {
+                    n.push_str(&format!(", disc {}/{}", t.disc, a.disc_count()));
+                }
+                format!(" [{n}]")
+            }
+            (Some(_), None) => " [not found in album track list]".to_string(),
+            _ => String::new(),
+        };
         println!(
-            "[{num}] {} -> {} ({})",
+            "[{num}] {} -> {} ({}){track_note}",
             fmt_time(start),
             fmt_time(end),
             out_path.display()
@@ -222,15 +285,120 @@ fn run(cli: Cli) -> Result<(), String> {
     }
 }
 
+/// Identify the album for each distinct recorded artwork file.
+fn resolve_albums(cli: &Cli, entries: &[Entry], base: &Path, fetcher: &mut Fetcher) -> HashMap<PathBuf, AlbumInfo> {
+    let mut result = HashMap::new();
+    let mut missing = 0;
+    println!("album cache: {}", fetcher.cache().dir().display());
+
+    for entry in entries {
+        let Some(recorded) = entry.artwork.as_ref().map(|a| base.join(a)) else {
+            continue;
+        };
+        if result.contains_key(&recorded) || !recorded.is_file() {
+            continue;
+        }
+        let label = match (entry.album_artist.trim(), entry.artist.trim(), entry.album.trim()) {
+            (_, _, "") => display_name(entry, 0),
+            ("", a, al) | (a, _, al) => format!("{a} - {al}"),
+        };
+        let q = Query {
+            artist: &entry.artist,
+            album_artist: &entry.album_artist,
+            album: &entry.album,
+            title: &entry.title,
+            duration: entry_times(entry).map(|(s, e)| e - s),
+        };
+
+        let outcome = if cli.dry_run {
+            match fetcher.cached(&recorded, &q) {
+                Some(a) => Outcome::Found { album: Box::new(a), cached: true },
+                None => {
+                    println!("album: {label}: would search online");
+                    continue;
+                }
+            }
+        } else {
+            if cli.refresh_lookup || fetcher.cached(&recorded, &q).is_none() {
+                println!("album: {label}: searching...");
+            }
+            fetcher.lookup(&recorded, &q, cli.refresh_lookup)
+        };
+
+        match outcome {
+            Outcome::Found { album, cached } => {
+                let mut info = format!(
+                    "{} tracks{}",
+                    album.tracks.len(),
+                    if album.disc_count() > 1 { format!(" on {} discs", album.disc_count()) } else { String::new() }
+                );
+                match &album.artwork {
+                    Some(a) => info.push_str(&format!(", cover {}x{}", a.width, a.height)),
+                    None => info.push_str(", no larger cover"),
+                }
+                println!(
+                    "album: {label}: {} ({}, {info})",
+                    if cached { "cached" } else { "found" },
+                    album.source
+                );
+                result.insert(recorded, *album);
+            }
+            Outcome::NotFound { reason } => {
+                println!("album: {label}: {reason}");
+                missing += 1;
+            }
+        }
+    }
+    if missing > 0 {
+        println!("album: {missing} album(s) not identified; their tracks keep the recorded tags and artwork");
+    }
+    result
+}
+
+/// Tags for one output file. Only values that are known and meaningful are
+/// included: no track number unless the track was found on its album, and no
+/// disc number for single-disc albums.
+fn build_tags(entry: &Entry, album: Option<&AlbumInfo>, track: Option<&TrackInfo>) -> Vec<(&'static str, String)> {
+    let mut tags = Vec::new();
+    let mut add = |k: &'static str, v: Option<&str>| {
+        if let Some(v) = v.map(str::trim).filter(|v| !v.is_empty()) {
+            tags.push((k, v.to_string()));
+        }
+    };
+    add("title", Some(&entry.title));
+    add("artist", Some(&entry.artist));
+    add("album", Some(&entry.album));
+    let album_artist = Some(entry.album_artist.as_str())
+        .filter(|s| !s.trim().is_empty())
+        .or(album.map(|a| a.artist.as_str()));
+    add("album_artist", album_artist);
+
+    let Some(a) = album else { return tags };
+    if let Some(t) = track {
+        let n = match a.track_count(t.disc) {
+            Some(total) => format!("{}/{total}", t.number),
+            None => t.number.to_string(),
+        };
+        add("track", Some(&n));
+        if a.disc_count() > 1 {
+            add("disc", Some(&format!("{}/{}", t.disc, a.disc_count())));
+        }
+        add("isrc", t.isrc.as_deref());
+    }
+    add("date", a.release_date.as_deref());
+    add("genre", a.genre.as_deref());
+    add("copyright", a.copyright.as_deref());
+    add("publisher", a.label.as_deref());
+    tags
+}
+
 #[allow(clippy::too_many_arguments)]
 fn ffmpeg_args(
     cli: &Cli,
     video: &Path,
     start: f64,
     duration: f64,
-    entry: &Entry,
-    num: usize,
-    total: usize,
+    tags: &[(&str, String)],
     artwork: Option<&Path>,
     out: &Path,
 ) -> Vec<String> {
@@ -263,19 +431,8 @@ fn ffmpeg_args(
     }
     // Drop metadata/chapters inherited from the recording, then set our own.
     a.extend(["-map_metadata".into(), "-1".into(), "-map_chapters".into(), "-1".into()]);
-    if !matches!(cli.format, Format::Wav) {
-        let tags = [
-            ("title", &entry.title),
-            ("artist", &entry.artist),
-            ("album", &entry.album),
-            ("album_artist", &entry.album_artist),
-        ];
-        for (k, v) in tags {
-            if !v.trim().is_empty() {
-                a.extend(["-metadata".into(), format!("{k}={v}")]);
-            }
-        }
-        a.extend(["-metadata".into(), format!("track={num}/{total}")]);
+    for (k, v) in tags {
+        a.extend(["-metadata".into(), format!("{k}={v}")]);
     }
     if matches!(cli.format, Format::M4a) {
         a.extend(["-movflags".into(), "+faststart".into()]);
@@ -361,5 +518,63 @@ mod tests {
         assert_eq!(sanitize("re:treat / a?b"), "re_treat _ a_b");
         assert_eq!(sanitize(".anxious. - x."), "anxious. - x");
         assert_eq!(sanitize("..."), "track");
+    }
+}
+
+#[cfg(test)]
+mod tag_tests {
+    use super::*;
+    use cache::DiscInfo;
+
+    fn entry() -> Entry {
+        serde_json::from_str(r#"{"title":"T","artist":"A","album":"Al","startSeconds":0,"endSeconds":1}"#).unwrap()
+    }
+
+    fn album(discs: &[u32]) -> AlbumInfo {
+        let mut a: AlbumInfo = serde_json::from_str(
+            r#"{"key":"k","source":"s","id":"1","title":"Al","artist":"AA","release_date":"2020-01-02",
+                "discs":[],"tracks":[{"disc":2,"number":3,"title":"T","isrc":"X1"}],"fingerprint":"","fetched_at":0}"#,
+        )
+        .unwrap();
+        a.discs = discs.iter().enumerate().map(|(i, &n)| DiscInfo { number: i as u32 + 1, track_count: n }).collect();
+        a
+    }
+
+    fn get<'a>(tags: &'a [(&str, String)], k: &str) -> Option<&'a str> {
+        tags.iter().find(|(key, _)| *key == k).map(|(_, v)| v.as_str())
+    }
+
+    #[test]
+    fn tags_without_album_have_no_numbers() {
+        let tags = build_tags(&entry(), None, None);
+        assert_eq!(get(&tags, "title"), Some("T"));
+        assert_eq!(get(&tags, "track"), None);
+        assert_eq!(get(&tags, "album_artist"), None);
+    }
+
+    #[test]
+    fn disc_tag_only_for_multi_disc_albums() {
+        let e = entry();
+        let multi = album(&[10, 12]);
+        let tags = build_tags(&e, Some(&multi), multi.find_track("T", None));
+        assert_eq!(get(&tags, "track"), Some("3/12"));
+        assert_eq!(get(&tags, "disc"), Some("2/2"));
+        assert_eq!(get(&tags, "isrc"), Some("X1"));
+        assert_eq!(get(&tags, "album_artist"), Some("AA"));
+        assert_eq!(get(&tags, "date"), Some("2020-01-02"));
+
+        let single = album(&[12]);
+        let tags = build_tags(&e, Some(&single), single.find_track("T", None));
+        assert_eq!(get(&tags, "disc"), None);
+    }
+
+    #[test]
+    fn track_not_on_album_gets_album_tags_only() {
+        let a = album(&[12]);
+        let mut e = entry();
+        e.title = "Other".into();
+        let tags = build_tags(&e, Some(&a), a.find_track(&e.title, None));
+        assert_eq!(get(&tags, "track"), None);
+        assert_eq!(get(&tags, "date"), Some("2020-01-02"));
     }
 }

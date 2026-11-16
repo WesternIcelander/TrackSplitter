@@ -61,6 +61,9 @@ tracksplitter repair <files or folders...> --in-place
   one is larger. Title, artist and album are never changed.
 - `-n` shows what would change without writing anything.
 - `--no-lookup` uses only what's already in the cache, without going online.
+- Each file's audio is decoded with ffmpeg to check it isn't damaged or
+  copy-protected; files that fail are flagged in the summary with ffmpeg's
+  error. `--no-decode-check` skips this, which is faster for large folders.
 
 Each file's album is identified from, in order: the cache (by embedded
 cover, then by name), Apple's album or track ID (stored in files from the
@@ -80,8 +83,9 @@ from .m4a files by default (`--keep-purchase-info` keeps it):
   Plus purchases), which holds the buyer's name and an account ID. It's
   replaced by empty padding of the same size, so nothing else in the file
   moves. Copy-protected files need this box to play and are left alone: the
-  box is only removed after ffmpeg has decoded the start of the audio without
-  it. Files that fail that check are flagged in the summary.
+  box is only removed after ffmpeg has decoded the audio without errors, even
+  with `--no-decode-check`. Files that fail that check are flagged in the
+  summary.
 
 Apple's catalog IDs (`cnID`, `plID`, `atID`) and the purchase date are kept.
 
@@ -159,6 +163,10 @@ matched by name instead, in this order:
    track must be on the album, and the recording can't be more than 10 seconds
    longer than the track. With no cover to compare, these albums are marked
    "by names only" and flagged every time they're used.
+
+"Exactly" ignores case and punctuation. Track titles also treat "Pt." and
+"Part" as the same word, and a track is found in an album's track list even
+when one side adds a bracketed or " - " suffix such as "(Remastered)".
 
 ### Spotify
 

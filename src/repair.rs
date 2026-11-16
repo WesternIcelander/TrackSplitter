@@ -57,8 +57,13 @@ pub struct RepairArgs {
     #[arg(long)]
     keep_purchase_info: bool,
 
-    /// ffmpeg executable, used to check that audio isn't copy-protected
-    /// before its purchase info is removed
+    /// Don't decode each file's audio to check it isn't damaged. Files with
+    /// purchase info to remove are still checked.
+    #[arg(long)]
+    no_decode_check: bool,
+
+    /// ffmpeg executable, used to check that audio decodes (it isn't damaged
+    /// or copy-protected)
     #[arg(long, default_value = "ffmpeg")]
     ffmpeg: PathBuf,
 
@@ -162,6 +167,7 @@ pub fn run(args: RepairArgs) -> Result<(), String> {
     }
 
     let mut ident = Identifier::default();
+    let mut ffmpeg_missing = false;
     for (i, (src, dest)) in files.iter().enumerate() {
         let num = i + 1;
         let label = src.display().to_string();
@@ -176,6 +182,29 @@ pub fn run(args: RepairArgs) -> Result<(), String> {
         };
 
         let mut attention = Vec::new();
+
+        // Decode the whole file to catch damaged or copy-protected audio.
+        // None: not checked; Some(None): ffmpeg couldn't be run.
+        let mut decoded: Option<Option<Result<(), String>>> = None;
+        if !args.no_decode_check && !ffmpeg_missing {
+            let d = audio_decodes(&args.ffmpeg, src);
+            match &d {
+                Some(Err(e)) => attention.push(format!(
+                    "the audio couldn't be decoded ({e}): the file may be damaged or copy-protected, and may not play \
+                     everywhere"
+                )),
+                Some(Ok(())) => {}
+                None => {
+                    ffmpeg_missing = true;
+                    report.notice(format!(
+                        "{} couldn't be run, so audio wasn't checked for damage",
+                        args.ffmpeg.display()
+                    ));
+                }
+            }
+            decoded = Some(d);
+        }
+
         let resolved = fetcher.as_mut().map(|f| ident.identify(f, &info, offline, common.refresh_lookup));
         let (album, matched) = match &resolved {
             Some(Ok((a, m))) => (Some(a.as_ref()), Some(m)),
@@ -239,15 +268,23 @@ pub fn run(args: RepairArgs) -> Result<(), String> {
         if strip && info.purchase_sinf {
             // Encrypted audio needs its purchase-info box to play. Only remove
             // it when the audio can be decoded without it.
-            match audio_decodes(&args.ffmpeg, src) {
-                Some(true) => {}
-                Some(false) => {
+            let d = match decoded.take() {
+                Some(d) => d,
+                None if ffmpeg_missing => None,
+                None => audio_decodes(&args.ffmpeg, src),
+            };
+            match d {
+                Some(Ok(())) => {}
+                Some(Err(e)) => {
                     strip = false;
-                    attention.push(
-                        "the audio couldn't be decoded: the file may be damaged or still encrypted, and may not play \
-                         anywhere; its purchase info was left in place"
-                            .into(),
-                    );
+                    if args.no_decode_check {
+                        attention.push(format!(
+                            "the audio couldn't be decoded ({e}): the file may be damaged or still encrypted, and may \
+                             not play everywhere; its purchase info was left in place"
+                        ));
+                    } else {
+                        attention.push("its purchase info was left in place, since the audio may need it".into());
+                    }
                 }
                 None => {
                     strip = false;
@@ -572,17 +609,36 @@ fn walk(dir: &Path, out: &mut Vec<PathBuf>) -> std::io::Result<()> {
     Ok(())
 }
 
-/// Whether ffmpeg decodes the start of the audio without errors; None if
-/// ffmpeg can't be run.
-fn audio_decodes(ffmpeg: &Path, path: &Path) -> Option<bool> {
+/// Whether ffmpeg decodes all of the audio without errors; the error
+/// otherwise. None if ffmpeg can't be run.
+fn audio_decodes(ffmpeg: &Path, path: &Path) -> Option<Result<(), String>> {
     let out = std::process::Command::new(ffmpeg)
-        .args(["-v", "error", "-t", "20", "-i"])
+        .args(["-nostdin", "-v", "error", "-i"])
         .arg(path)
         .args(["-map", "0:a:0", "-f", "null", "-"])
         .stdin(std::process::Stdio::null())
         .output()
         .ok()?;
-    Some(out.status.success() && out.stderr.is_empty())
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    let lines: Vec<&str> = stderr.lines().map(str::trim).filter(|l| !l.is_empty()).collect();
+    if out.status.success() && lines.is_empty() {
+        return Some(Ok(()));
+    }
+    Some(Err(decode_error(&lines)))
+}
+
+/// A short description of ffmpeg's decode errors: the first message without
+/// its "[aac @ 0x...]" prefix, and how many there were.
+fn decode_error(lines: &[&str]) -> String {
+    let first = lines.first().map_or("ffmpeg failed", |l| match l.strip_prefix('[') {
+        Some(rest) => rest.split_once("] ").map_or(*l, |(_, msg)| msg),
+        None => l,
+    });
+    let first = first.trim_end_matches('.');
+    match lines.len() {
+        0 | 1 => first.to_string(),
+        n => format!("{first}, and {} more", n - 1),
+    }
 }
 
 fn image_width(bytes: &[u8]) -> Option<u32> {
@@ -806,6 +862,20 @@ mod tests {
             .arg(out)
             .status()
             .is_ok_and(|s| s.success())
+    }
+
+    #[test]
+    fn summarizes_decode_errors() {
+        assert_eq!(decode_error(&[]), "ffmpeg failed");
+        assert_eq!(
+            decode_error(&["[aac @ 0x7f8] Number of bands (20) exceeds limit (14)."]),
+            "Number of bands (20) exceeds limit (14)"
+        );
+        assert_eq!(
+            decode_error(&["[aac @ 0x1] channel element 0.0 is not allocated", "[aac @ 0x1] Error", "x"]),
+            "channel element 0.0 is not allocated, and 2 more"
+        );
+        assert_eq!(decode_error(&["Invalid data found"]), "Invalid data found");
     }
 
     fn decodes(path: &Path) -> bool {

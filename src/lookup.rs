@@ -7,7 +7,7 @@
 //! next track from the same album, in any recording, needs no network access.
 
 use crate::cache::{
-    checksum, normalize, now, strip_brackets, AlbumInfo, ArtworkInfo, Cache, DiscInfo, TrackInfo,
+    checksum, normalize, normalize_title, now, strip_brackets, AlbumInfo, ArtworkInfo, Cache, DiscInfo, TrackInfo,
 };
 use crate::spotify::{self, Credentials, Hit};
 use image::{imageops::FilterType, DynamicImage, ImageFormat};
@@ -549,7 +549,7 @@ impl Fetcher {
             for query in &queries {
                 let hits = client.search(query, lang.as_deref())?;
                 for hit in hits {
-                    if normalize(&hit.name) != normalize(title) {
+                    if normalize_title(&hit.name) != normalize_title(title) {
                         continue;
                     }
                     if !checked.insert(hit.album_id.clone()) {
@@ -592,8 +592,8 @@ impl Fetcher {
                     album.fetched_at = now();
                     album.discs = discs_from_tracks(&album.tracks);
                     if let Some(isrc) = &hit.isrc {
-                        let want = normalize(title);
-                        if let Some(t) = album.tracks.iter_mut().find(|t| normalize(&t.title) == want) {
+                        let want = normalize_title(title);
+                        if let Some(t) = album.tracks.iter_mut().find(|t| normalize_title(&t.title) == want) {
                             t.isrc = Some(isrc.clone());
                         }
                     }
@@ -910,8 +910,8 @@ impl Fetcher {
         )?;
         let releases: Vec<&Value> = array(&v, "releases").collect();
         let has_title = |r: &&Value| {
-            let want = normalize(title);
-            array(r, "media").any(|m| array(m, "tracks").any(|t| normalize(t["title"].as_str().unwrap_or("")) == want))
+            let want = normalize_title(title);
+            array(r, "media").any(|m| array(m, "tracks").any(|t| normalize_title(t["title"].as_str().unwrap_or("")) == want))
         };
         let official = |r: &&Value| r["status"] == "Official";
         // A release group holds every edition; pick one that contains this track.

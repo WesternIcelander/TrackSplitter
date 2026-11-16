@@ -121,10 +121,10 @@ impl AlbumInfo {
     /// length is closest to `duration_secs` wins.
     pub fn find_track(&self, title: &str, duration_secs: Option<f64>) -> Option<&TrackInfo> {
         let rules: [fn(&str) -> String; 3] = [
-            |s| normalize(s),
-            |s| normalize(&strip_brackets(s)),
+            |s| normalize_title(s),
+            |s| normalize_title(&strip_brackets(s)),
             // "Song - Remastered 2011" -> "Song"
-            |s| normalize(&strip_brackets(s.split(" - ").next().unwrap_or(s))),
+            |s| normalize_title(&strip_brackets(s.split(" - ").next().unwrap_or(s))),
         ];
         for rule in rules {
             let want = rule(title);
@@ -254,6 +254,19 @@ pub fn normalize(s: &str) -> String {
         .join(" ")
 }
 
+/// `normalize` for track titles, also treating abbreviations as the words
+/// they stand for: "Song, Pt. 2" and "Song (Part 2)" compare equal.
+pub fn normalize_title(s: &str) -> String {
+    normalize(s)
+        .split(' ')
+        .map(|w| match w {
+            "pt" => "part",
+            w => w,
+        })
+        .collect::<Vec<_>>()
+        .join(" ")
+}
+
 /// "Night in the Woods (Original Soundtrack, Vol. 1) [At the End]" -> "Night in the Woods"
 pub fn strip_brackets(s: &str) -> String {
     let mut out = String::new();
@@ -340,6 +353,16 @@ mod tests {
         assert_eq!(a.find_track("Possum Springs", None).unwrap().number, 2);
         assert_eq!(a.find_track("Intro", None).unwrap().number, 3);
         assert!(a.find_track("Unknown", None).is_none());
+    }
+
+    #[test]
+    fn part_and_pt_are_the_same_word() {
+        let a = album(&[(1, 1, "Suite, Pt. 1", None), (1, 2, "Suite (Part 2)", None), (1, 3, "Ptolemy", None)]);
+        assert_eq!(a.find_track("Suite, Part 1", None).unwrap().number, 1);
+        assert_eq!(a.find_track("Suite Pt. 2", None).unwrap().number, 2);
+        assert_eq!(a.find_track("Suite - Pt 2", None).unwrap().number, 2);
+        assert_eq!(a.find_track("ptolemy", None).unwrap().number, 3);
+        assert_eq!(normalize_title("PT. 3: The End"), "part 3 the end");
     }
 
     #[test]

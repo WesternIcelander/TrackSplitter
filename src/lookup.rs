@@ -287,31 +287,117 @@ impl Fetcher {
         Outcome::Found { album: Box::new(album), cached: false }
     }
 
-    pub fn has_spotify(&self) -> bool {
-        self.spotify.is_some()
-    }
-
-    /// Identify the album of an entry recorded without artwork, by searching
-    /// Spotify for a track whose title, artist and album all match exactly.
+    /// Identify the album of an entry recorded without artwork. First Spotify,
+    /// for a track whose title, artist and album all match exactly; then iTunes
+    /// and Deezer, for an album whose name and artist match exactly and that
+    /// contains the track (marked `name_only`, since no cover can be compared).
     pub fn lookup_by_name(&mut self, q: &Query, refresh: bool) -> Outcome {
-        if self.spotify.is_none() {
-            return not_found("no artwork recorded; add Spotify credentials to match it by name");
-        }
         if q.album.trim().is_empty() || q.title.trim().is_empty() {
             return not_found("no artwork recorded, and no album and title to match by name");
         }
         let key = format!("name-{}", checksum(format!("{}|{}", alias(q), normalize(q.title)).as_bytes()));
-        if !refresh && self.cache.lookup(&key).is_some_and(|r| r.is_fresh_miss(true)) {
-            return not_found("not found on Spotify on a recent run (use --refresh-lookup to search again)");
+        let spotify = self.spotify.is_some();
+        if !refresh && self.cache.lookup(&key).is_some_and(|r| r.is_fresh_miss(spotify)) {
+            return not_found("no match by name on a recent run (use --refresh-lookup to search again)");
         }
-        match self.spotify_lookup(q, None) {
-            Ok(Some(album)) => self.save(album, &key, q),
-            Ok(None) => {
-                let _ = self.cache.save_lookup(&key, None, &format!("{} - {}", alias(q), q.title), true);
-                not_found("no exact match on Spotify")
+        let mut errors = Vec::new();
+        if spotify {
+            match self.spotify_lookup(q, None) {
+                Ok(Some(album)) => return self.save(album, &key, q),
+                Ok(None) => {}
+                Err(e) => errors.push(format!("Spotify: {e}")),
             }
-            Err(e) => not_found(format!("Spotify: {e}")),
         }
+        match self.name_lookup(q) {
+            Ok(Some(album)) => return self.save(album, &key, q),
+            Ok(None) => {}
+            Err(e) => errors.push(e),
+        }
+        let searched = if spotify { "Spotify, iTunes or Deezer" } else { "iTunes or Deezer" };
+        if errors.is_empty() {
+            let _ = self.cache.save_lookup(&key, None, &format!("{} - {}", alias(q), q.title), spotify);
+            not_found(format!("no exact match by name on {searched}"))
+        } else {
+            not_found(format!("no exact match by name on {searched} ({})", errors.join("; ")))
+        }
+    }
+
+    /// Search iTunes, then Deezer, for an album whose name and artist match the
+    /// entry's exactly and that contains the track. The recording must not be
+    /// much longer than the track. There is no cover to compare, so the result
+    /// is marked `name_only`.
+    fn name_lookup(&mut self, q: &Query) -> Result<Option<AlbumInfo>, String> {
+        let artist = pick_artist(q);
+        let clean = strip_brackets(q.album);
+        let mut queries = vec![format!("{artist} {}", q.album), format!("{artist} {clean}")];
+        queries.dedup();
+        let want_album = normalize(q.album);
+        let want_artists: Vec<String> =
+            [q.artist, q.album_artist].iter().map(|a| normalize(a)).filter(|a| !a.is_empty()).collect();
+        let mut errors = Vec::new();
+        let mut seen = HashSet::new();
+
+        for source in [Source::ITunes, Source::Deezer] {
+            for query in &queries {
+                let found = match source {
+                    Source::ITunes => self.search_itunes(query),
+                    _ => self.search_deezer(query),
+                };
+                let candidates = match found {
+                    Ok(c) => c,
+                    Err(e) => {
+                        errors.push(format!("{}: {e}", source.name()));
+                        break;
+                    }
+                };
+                for cand in candidates {
+                    if normalize(&cand.album) != want_album
+                        || !want_artists.contains(&normalize(&cand.artist))
+                        || !seen.insert((source.slug(), cand.id.clone()))
+                    {
+                        continue;
+                    }
+                    let label = format!("{}: {} - {}", source.name(), cand.artist, cand.album);
+                    let mut album = match self.details(&cand, q.title) {
+                        Ok(a) => a,
+                        Err(e) => {
+                            errors.push(format!("{}: album details failed: {e}", source.name()));
+                            continue;
+                        }
+                    };
+                    let Some(track) = album.find_track(q.title, q.duration) else {
+                        self.log(&format!("{label}: names match, but \"{}\" is not on it", q.title));
+                        continue;
+                    };
+                    if let (Some(ms), Some(d)) = (track.duration_ms, q.duration) {
+                        if d > ms as f64 / 1000.0 + 10.0 {
+                            self.log(&format!("{label}: the recording is longer than its \"{}\"", track.title));
+                            continue;
+                        }
+                    }
+                    self.log(&format!("{label}: names match and the track is on it"));
+                    album.name_only = true;
+                    if let Ok((thumb, ..)) = self.download_image(&cand.thumb_url) {
+                        album.fingerprint = to_hex(&fingerprint(&thumb));
+                    }
+                    match self.download_image(&cand.full_url) {
+                        Ok((img, bytes, format)) => {
+                            let ext = if format == ImageFormat::Png { "png" } else { "jpg" };
+                            match self.cache.save_artwork(&album.key, ext, &bytes) {
+                                Ok(file) => {
+                                    album.artwork =
+                                        Some(ArtworkInfo { file, width: img.width(), height: img.height() })
+                                }
+                                Err(e) => eprintln!("warning: {e}"),
+                            }
+                        }
+                        Err(e) => self.log(&format!("{label}: cover download failed: {e}")),
+                    }
+                    return Ok(Some(album));
+                }
+            }
+        }
+        if errors.is_empty() { Ok(None) } else { Err(errors.join("; ")) }
     }
 
     fn spotify_lookup(&mut self, q: &Query, reference: Option<&DynamicImage>) -> Result<Option<AlbumInfo>, String> {
@@ -778,6 +864,7 @@ impl AlbumInfo {
             artwork: None,
             fingerprint: String::new(),
             aliases: Vec::new(),
+            name_only: false,
             fetched_at: 0,
         }
     }

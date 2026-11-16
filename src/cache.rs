@@ -46,6 +46,9 @@ pub struct AlbumInfo {
     /// Normalized "artist|album" names this album has been found under.
     #[serde(default)]
     pub aliases: Vec<String>,
+    /// Identified by names alone, with no cover to compare; worth checking.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub name_only: bool,
     /// Unix time of the online lookup.
     pub fetched_at: u64,
 }
@@ -313,6 +316,7 @@ mod tests {
             artwork: None,
             fingerprint: String::new(),
             aliases: vec![],
+            name_only: false,
             fetched_at: 0,
         }
     }

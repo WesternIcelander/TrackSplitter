@@ -183,17 +183,21 @@ fn run(cli: Cli) -> Result<(), String> {
             .map_err(|e| format!("cannot create {}: {e}", out_dir.display()))?;
     }
 
+    let mut report = Report::default();
     let cache_dir = cli.cache_dir.clone().or_else(Cache::default_dir);
     let (albums, cache) = match (&cache_dir, cli.no_lookup) {
         (_, true) => (Vec::new(), None),
         (None, false) => {
-            eprintln!("warning: cannot find your home directory for the cache; skipping album lookup (pass --cache-dir to enable it)");
+            report.notice("cannot find your home directory for the cache; album lookup was skipped (pass --cache-dir to enable it)");
             (Vec::new(), None)
         }
         (Some(dir), false) => {
             let creds = match spotify::load_or_create(dir) {
                 Ok(spotify::Status::Created(p)) => {
-                    println!("created {}: fill in clientId and clientSecret from your Spotify app", p.display());
+                    report.notice(format!(
+                        "created {}: fill in clientId and clientSecret from your Spotify app",
+                        p.display()
+                    ));
                     None
                 }
                 Ok(spotify::Status::Empty(p)) => {
@@ -204,7 +208,7 @@ fn run(cli: Cli) -> Result<(), String> {
                 }
                 Ok(spotify::Status::Ready(c)) => Some(c),
                 Err(e) => {
-                    eprintln!("warning: {e}");
+                    report.notice(e);
                     None
                 }
             };
@@ -220,26 +224,24 @@ fn run(cli: Cli) -> Result<(), String> {
     );
 
     let width = rec.entries.len().to_string().len().max(2);
-    let mut failures = 0;
     for (i, entry) in rec.entries.iter().enumerate() {
         let num = i + 1;
+        let label = display_name(entry, num);
         let (start, end) = match entry_times(entry) {
             Some(t) => t,
             None => {
-                eprintln!("[{num}] skipped: missing or invalid start/end time");
-                failures += 1;
+                report.fail(num, &label, "missing or invalid start/end time");
                 continue;
             }
         };
         let duration = end - start;
-        let label = display_name(entry, num);
         if duration <= 0.0 {
-            eprintln!("[{num}] skipped \"{label}\": end is not after start");
-            failures += 1;
+            report.fail(num, &label, "end is not after start");
             continue;
         }
         if duration < cli.min_duration {
             println!("[{num}] skipped \"{label}\": {duration:.1}s is shorter than --min-duration");
+            report.short += 1;
             continue;
         }
 
@@ -252,17 +254,20 @@ fn run(cli: Cli) -> Result<(), String> {
         let out_path = out_dir.join(file_name);
         if out_path.exists() && !cli.overwrite && !cli.dry_run {
             println!("[{num}] exists, skipping (use -y to overwrite): {}", out_path.display());
+            report.existing += 1;
             continue;
         }
 
+        let mut attention = Vec::new();
         let recorded_art = entry.artwork.as_ref().map(|a| base.join(a)).filter(|p| {
             let ok = p.is_file();
             if !ok {
-                eprintln!("[{num}] warning: artwork not found: {}", p.display());
+                attention.push(format!("recorded artwork file is missing: {}", p.display()));
             }
             ok
         });
-        let resolved = albums.get(i).and_then(Option::as_ref);
+        let resolution = albums.get(i);
+        let resolved = resolution.and_then(|r| r.as_ref().ok());
         let album = resolved.map(|r| r.album.as_ref());
         let track = album.and_then(|a| a.find_track(&entry.title, Some(duration)));
 
@@ -275,7 +280,7 @@ fn run(cli: Cli) -> Result<(), String> {
                 .or(recorded_art)
                 .map(|p| {
                     scaler.fit(&p, !cli.dry_run).unwrap_or_else(|e| {
-                        eprintln!("[{num}] warning: {e}; embedding artwork at full size");
+                        attention.push(format!("{e}; artwork embedded at full size"));
                         p
                     })
                 })
@@ -289,26 +294,35 @@ fn run(cli: Cli) -> Result<(), String> {
         };
         let args = ffmpeg_args(&cli, &video, start, duration, &tags, artwork.as_deref(), &out_path);
         let mut notes = Vec::new();
-        match (album, track) {
-            (Some(a), Some(t)) => {
-                let mut n = format!("track {}", t.number);
-                if let Some(total) = a.track_count(t.disc) {
-                    n.push_str(&format!("/{total}"));
-                }
-                if a.disc_count() > 1 {
-                    n.push_str(&format!(", disc {}/{}", t.disc, a.disc_count()));
-                }
-                notes.push(n);
+        if let (Some(a), Some(t)) = (album, track) {
+            let mut n = format!("track {}", t.number);
+            if let Some(total) = a.track_count(t.disc) {
+                n.push_str(&format!("/{total}"));
             }
-            (Some(_), None) => notes.push("not found in album track list".into()),
-            _ => {}
+            if a.disc_count() > 1 {
+                n.push_str(&format!(", disc {}/{}", t.disc, a.disc_count()));
+            }
+            notes.push(n);
         }
         if entry.artwork.is_none() {
-            notes.push("no artwork recorded".into());
+            attention.push("no artwork recorded".into());
         }
-        if resolved.is_some_and(|r| r.by_name) {
-            notes.push("album matched by name".into());
+        match resolution {
+            Some(Ok(r)) => {
+                if let Some(how) = r.matched.describe(&r.album) {
+                    attention.push(how);
+                }
+                if track.is_none() {
+                    attention.push(format!(
+                        "not found in the track list of {} - {} ({}), so it has no track number",
+                        r.album.artist, r.album.title, r.album.source
+                    ));
+                }
+            }
+            Some(Err(reason)) => attention.push(format!("album not identified ({reason})")),
+            None => {}
         }
+        notes.extend(attention.iter().cloned());
         let track_note = if notes.is_empty() { String::new() } else { format!(" [{}]", notes.join("; ")) };
         println!(
             "[{num}] {} -> {} ({}){track_note}",
@@ -322,6 +336,8 @@ fn run(cli: Cli) -> Result<(), String> {
                 let list: Vec<String> = freeform.iter().map(|(k, v)| format!("{k}={v}")).collect();
                 println!("     then add to the .m4a: {}", list.join(", "));
             }
+            report.attend(num, &label, attention);
+            report.written += 1;
             continue;
         }
 
@@ -332,27 +348,131 @@ fn run(cli: Cli) -> Result<(), String> {
             .map_err(|e| format!("failed to run {}: {e} (is ffmpeg installed?)", cli.ffmpeg.display()))?;
         if !status.success() {
             eprintln!("[{num}] ffmpeg failed ({status})");
-            failures += 1;
-        } else if !freeform.is_empty() {
+            report.fail(num, &label, format!("ffmpeg failed ({status})"));
+            continue;
+        }
+        if !freeform.is_empty() {
             if let Err(e) = m4a::write_freeform(&out_path, &freeform) {
                 eprintln!("[{num}] warning: {e}");
+                attention.push(format!("{e}; ISRC/label/barcode not saved"));
             }
+        }
+        report.attend(num, &label, attention);
+        report.written += 1;
+    }
+
+    report.print(cli.dry_run);
+    if report.failed.is_empty() {
+        Ok(())
+    } else {
+        Err(format!("{} track(s) failed", report.failed.len()))
+    }
+}
+
+/// Things to repeat at the end of the run, so they aren't lost in the scroll.
+#[derive(Default)]
+struct Report {
+    written: usize,
+    existing: usize,
+    short: usize,
+    failed: Vec<String>,
+    attention: Vec<String>,
+    notices: Vec<String>,
+}
+
+impl Report {
+    fn notice(&mut self, msg: impl Into<String>) {
+        let msg = msg.into();
+        eprintln!("warning: {msg}");
+        self.notices.push(msg);
+    }
+
+    fn fail(&mut self, num: usize, label: &str, why: impl std::fmt::Display) {
+        eprintln!("[{num}] {label}: {why}");
+        self.failed.push(format!("[{num}] {label}: {why}"));
+    }
+
+    fn attend(&mut self, num: usize, label: &str, items: Vec<String>) {
+        if !items.is_empty() {
+            self.attention.push(format!("[{num}] {label}: {}", items.join("; ")));
         }
     }
 
-    if failures > 0 {
-        Err(format!("{failures} track(s) failed"))
-    } else {
-        Ok(())
+    fn print(&self, dry_run: bool) {
+        println!();
+        println!("Summary");
+        println!("-------");
+        let mut line = format!(
+            "{} track(s) {}",
+            self.written,
+            if dry_run { "would be written" } else { "written" }
+        );
+        if !self.failed.is_empty() {
+            line.push_str(&format!(", {} failed", self.failed.len()));
+        }
+        if self.existing > 0 {
+            line.push_str(&format!(", {} skipped because they exist (use -y to overwrite)", self.existing));
+        }
+        if self.short > 0 {
+            line.push_str(&format!(", {} skipped as shorter than --min-duration", self.short));
+        }
+        println!("{line}");
+        let section = |title: &str, items: &[String]| {
+            if !items.is_empty() {
+                println!();
+                println!("{title} ({}):", items.len());
+                for item in items {
+                    println!("  {item}");
+                }
+            }
+        };
+        section("Failed", &self.failed);
+        section("Check these tracks", &self.attention);
+        section("Notices", &self.notices);
+        if self.failed.is_empty() && self.attention.is_empty() && self.notices.is_empty() {
+            println!("Nothing needs attention.");
+        }
     }
 }
 
 /// The album identified for one entry.
 struct Resolved {
     album: Rc<AlbumInfo>,
-    /// The entry had no recorded artwork; the album was matched by artist and
-    /// album name to one identified for another track.
-    by_name: bool,
+    matched: Matched,
+}
+
+/// How an entry's album was identified.
+enum Matched {
+    /// By the entry's recorded artwork.
+    Artwork,
+    /// By name, to the album of another entry in this recording.
+    SameRecording,
+    /// By name, to an album in the cache.
+    Cache,
+    /// By name, searched online for this entry.
+    Online,
+}
+
+impl Matched {
+    /// What the summary should say about the match, if anything.
+    fn describe(&self, album: &AlbumInfo) -> Option<String> {
+        let how = match self {
+            Matched::Artwork if !album.name_only => return None,
+            Matched::Artwork => "album matched by artwork".to_string(),
+            Matched::SameRecording => "album matched by name to another track in this recording".to_string(),
+            Matched::Cache => "album matched by name to a cached album".to_string(),
+            Matched::Online => format!("album found by name on {}", album.source),
+        };
+        if album.name_only {
+            // Say which album, so it can be checked.
+            Some(format!(
+                "{how}, by names only with no cover to compare; check it: {} - {} ({})",
+                album.artist, album.title, album.source
+            ))
+        } else {
+            Some(how)
+        }
+    }
 }
 
 fn query(entry: &Entry) -> Query<'_> {
@@ -369,8 +489,13 @@ fn query(entry: &Entry) -> Query<'_> {
 /// up by it (once per distinct image). Entries without artwork reuse an album
 /// identified under the same artist and album name, in this recording or in
 /// the cache.
-fn resolve_albums(cli: &Cli, entries: &[Entry], base: &Path, fetcher: &mut Fetcher) -> Vec<Option<Resolved>> {
-    let mut by_art: HashMap<PathBuf, Option<Rc<AlbumInfo>>> = HashMap::new();
+fn resolve_albums(
+    cli: &Cli,
+    entries: &[Entry],
+    base: &Path,
+    fetcher: &mut Fetcher,
+) -> Vec<Result<Resolved, String>> {
+    let mut by_art: HashMap<PathBuf, Result<Rc<AlbumInfo>, String>> = HashMap::new();
     let mut by_name: HashMap<String, Rc<AlbumInfo>> = HashMap::new();
     let mut missing = 0;
     println!("album cache: {}", fetcher.cache().dir().display());
@@ -380,7 +505,7 @@ fn resolve_albums(cli: &Cli, entries: &[Entry], base: &Path, fetcher: &mut Fetch
     for entry in entries {
         let Some(recorded) = recorded(entry) else { continue };
         if let Some(found) = by_art.get(&recorded) {
-            if let Some(a) = found {
+            if let Ok(a) = found {
                 by_name.entry(lookup::alias(&query(entry))).or_insert_with(|| a.clone());
             }
             continue;
@@ -393,7 +518,7 @@ fn resolve_albums(cli: &Cli, entries: &[Entry], base: &Path, fetcher: &mut Fetch
                 Some(a) => Outcome::Found { album: Box::new(a), cached: true },
                 None => {
                     println!("album: {label}: would search online");
-                    by_art.insert(recorded, None);
+                    by_art.insert(recorded, Err("not in the cache; a real run would search online".into()));
                     continue;
                 }
             }
@@ -414,34 +539,44 @@ fn resolve_albums(cli: &Cli, entries: &[Entry], base: &Path, fetcher: &mut Fetch
                 );
                 let album = Rc::new(*album);
                 by_name.entry(lookup::alias(&q)).or_insert_with(|| album.clone());
-                by_art.insert(recorded, Some(album));
+                by_art.insert(recorded, Ok(album));
             }
             Outcome::NotFound { reason } => {
                 println!("album: {label}: {reason}");
-                by_art.insert(recorded, None);
+                by_art.insert(recorded, Err(reason));
                 missing += 1;
             }
         }
     }
 
     // Entries recorded without artwork: match by name, in this recording
-    // first, then the cache, then Spotify (exact title, artist and album).
+    // first, then the cache, then online (Spotify, then iTunes and Deezer).
     let mut from_cache: HashMap<String, Option<Rc<AlbumInfo>>> = HashMap::new();
+    let mut online: HashMap<String, Result<Rc<AlbumInfo>, String>> = HashMap::new();
     let mut result = Vec::with_capacity(entries.len());
     for entry in entries {
         if let Some(p) = recorded(entry) {
-            result.push(by_art.get(&p).cloned().flatten().map(|album| Resolved { album, by_name: false }));
+            let r = by_art.get(&p).cloned().unwrap_or_else(|| Err("not looked up".into()));
+            result.push(r.map(|album| Resolved { album, matched: Matched::Artwork }));
             continue;
         }
         let q = query(entry);
         if q.album.trim().is_empty() {
-            result.push(None); // A name match on the track title alone is too weak.
+            // A name match on the track title alone is too weak.
+            result.push(Err("no artwork and no album name to match".into()));
             continue;
         }
         let alias = lookup::alias(&q);
-        let mut album = by_name.get(&alias).cloned();
-        if album.is_none() && !cli.refresh_lookup {
-            album = from_cache
+        if let Some(album) = by_name.get(&alias) {
+            result.push(Ok(Resolved { album: album.clone(), matched: Matched::SameRecording }));
+            continue;
+        }
+        if let Some(Ok(album)) = online.get(&alias) {
+            result.push(Ok(Resolved { album: album.clone(), matched: Matched::Online }));
+            continue;
+        }
+        if !cli.refresh_lookup {
+            let cached = from_cache
                 .entry(alias.clone())
                 .or_insert_with(|| {
                     let a = fetcher.cached_by_name(&q).map(Rc::new);
@@ -456,34 +591,39 @@ fn resolve_albums(cli: &Cli, entries: &[Entry], base: &Path, fetcher: &mut Fetch
                     a
                 })
                 .clone();
-        }
-        if album.is_none() && fetcher.has_spotify() {
-            let label = format!("{} - {}", album_label(entry), entry.title.trim());
-            if cli.dry_run {
-                println!("album: {label}: no artwork recorded; would search Spotify by name");
-            } else {
-                println!("album: {label}: no artwork recorded; searching Spotify by name...");
-                match fetcher.lookup_by_name(&q, cli.refresh_lookup) {
-                    Outcome::Found { album: a, cached } => {
-                        println!(
-                            "album: {label}: {} ({}, {})",
-                            if cached { "cached" } else { "found" },
-                            a.source,
-                            album_summary(&a)
-                        );
-                        let a = Rc::new(*a);
-                        by_name.insert(alias.clone(), a.clone());
-                        from_cache.insert(alias, Some(a.clone()));
-                        album = Some(a);
-                    }
-                    Outcome::NotFound { reason } => {
-                        println!("album: {label}: {reason}");
-                        missing += 1;
-                    }
-                }
+            if let Some(album) = cached {
+                result.push(Ok(Resolved { album, matched: Matched::Cache }));
+                continue;
             }
         }
-        result.push(album.map(|album| Resolved { album, by_name: true }));
+
+        let label = format!("{} - {}", album_label(entry), entry.title.trim());
+        if cli.dry_run {
+            println!("album: {label}: no artwork recorded; would search by name online");
+            result.push(Err("not in the cache; a real run would search by name online".into()));
+            continue;
+        }
+        println!("album: {label}: no artwork recorded; searching by name...");
+        match fetcher.lookup_by_name(&q, cli.refresh_lookup) {
+            Outcome::Found { album, cached } => {
+                println!(
+                    "album: {label}: {} ({}, {}){}",
+                    if cached { "cached" } else { "found" },
+                    album.source,
+                    album_summary(&album),
+                    if album.name_only { ", by names only" } else { "" }
+                );
+                let album = Rc::new(*album);
+                online.insert(alias, Ok(album.clone()));
+                result.push(Ok(Resolved { album, matched: Matched::Online }));
+            }
+            Outcome::NotFound { reason } => {
+                println!("album: {label}: {reason}");
+                missing += 1;
+                // Other tracks of the same album may still match by their own title.
+                result.push(Err(reason));
+            }
+        }
     }
 
     if missing > 0 {
@@ -699,6 +839,17 @@ mod tag_tests {
 
     fn get<'a>(tags: &'a [(&str, String)], k: &str) -> Option<&'a str> {
         tags.iter().find(|(key, _)| *key == k).map(|(_, v)| v.as_str())
+    }
+
+    #[test]
+    fn describes_how_albums_were_matched() {
+        let mut a = album(&[12]);
+        assert_eq!(Matched::Artwork.describe(&a), None, "artwork matches need no attention");
+        assert_eq!(Matched::Online.describe(&a).unwrap(), "album found by name on s");
+        a.name_only = true;
+        let d = Matched::Cache.describe(&a).unwrap();
+        assert!(d.contains("by names only") && d.contains("AA - Al (s)"), "{d}");
+        assert!(Matched::Artwork.describe(&a).is_some());
     }
 
     #[test]

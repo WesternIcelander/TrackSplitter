@@ -61,6 +61,13 @@ A value is only written when it's known. With `--no-lookup`, or when an album
 can't be identified, tracks get no track number at all rather than a guessed
 one. WAV files get no tags.
 
+## Summary
+
+Every run ends with a summary that repeats anything worth checking, so it
+isn't lost in the scroll: tracks that failed, tracks recorded without artwork,
+albums matched by name, albums that weren't identified, tracks not found on
+their album's track list, and other warnings.
+
 ## How albums are identified
 
 The artwork captured with a recording comes from the system's media player API
@@ -70,11 +77,18 @@ cover looks the same as the recorded artwork. A different edition or an
 unrelated album with the same name is rejected. When several editions share a
 cover, it prefers one whose track list includes the track.
 
-Players don't always report artwork. A track recorded without artwork uses
-the album identified for another track with the same artist and album name,
-in the same recording or in the cache. These tracks are marked
-`no artwork recorded` in the output, and `album matched by name` when an
-album was found.
+Players don't always report artwork. A track recorded without artwork is
+matched by name instead, in this order:
+
+1. the album identified for another track with the same artist and album name
+   in the same recording
+2. an album in the cache found under the same artist and album name
+3. Spotify, if set up (see below): title, an artist and album name must match
+   exactly
+4. iTunes, then Deezer: the album name and artist must match exactly, the
+   track must be on the album, and the recording can't be more than 10 seconds
+   longer than the track. With no cover to compare, these albums are marked
+   "by names only" and flagged every time they're used.
 
 ### Spotify
 

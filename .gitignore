@@ -1,0 +1,14 @@
+# Build artifacts
+/target
+
+# Sample recordings and generated output
+*.mp4
+*.mkv
+*.mov
+*.media.json
+*.artwork/
+*.tracks/
+
+# OS clutter
+.DS_Store
+Thumbs.db

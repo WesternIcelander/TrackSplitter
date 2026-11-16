@@ -6,6 +6,7 @@
 //! albums/<source>-<id>.json   full album metadata, including every track
 //! artwork/<source>-<id>.jpg   full-size cover
 //! lookups/<checksum>.json     recorded artwork checksum -> album key (or a miss)
+//! scaled/<checksum>-<max>.jpg artwork scaled down for embedding (see artwork.rs)
 //! ```
 
 use serde::{Deserialize, Serialize};
@@ -257,7 +258,7 @@ fn write_json<T: Serialize>(path: &Path, value: &T) -> Result<(), String> {
 }
 
 /// Write to a temporary file and rename, so readers never see a partial file.
-fn write_atomic(path: &Path, bytes: &[u8]) -> Result<(), String> {
+pub fn write_atomic(path: &Path, bytes: &[u8]) -> Result<(), String> {
     let dir = path.parent().unwrap_or(Path::new("."));
     std::fs::create_dir_all(dir).map_err(|e| format!("cannot create {}: {e}", dir.display()))?;
     let tmp = path.with_extension(format!("tmp{}", std::process::id()));

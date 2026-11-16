@@ -2,12 +2,14 @@
 //! accompanying `*.media.json` description. Requires `ffmpeg` on the PATH (or
 //! passed via `--ffmpeg`).
 
+mod artwork;
 mod cache;
 mod lookup;
 
 use clap::{Parser, ValueEnum};
 use serde::Deserialize;
 use cache::{AlbumInfo, Cache, TrackInfo};
+use artwork::Scaler;
 use lookup::{Fetcher, Outcome, Query};
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
@@ -94,6 +96,11 @@ struct Cli {
     #[arg(long)]
     no_artwork: bool,
 
+    /// Scale embedded artwork down so its longest side is at most this many
+    /// pixels (0 = no limit). Cached full-size covers are kept unchanged.
+    #[arg(long, value_name = "PX", default_value_t = 1400)]
+    artwork_max_size: u32,
+
     /// Identify each album online (iTunes, Deezer, MusicBrainz) using the recorded
     /// artwork, then add track/disc numbers, release date, genre, etc. and embed
     /// the full-size cover. Results are cached and shared between recordings.
@@ -172,11 +179,10 @@ fn run(cli: Cli) -> Result<(), String> {
             .map_err(|e| format!("cannot create {}: {e}", out_dir.display()))?;
     }
 
+    let cache_dir = cli.cache_dir.clone().or_else(Cache::default_dir);
     let (albums, cache) = if cli.lookup || cli.refresh_lookup {
-        let dir = cli
-            .cache_dir
+        let dir = cache_dir
             .clone()
-            .or_else(Cache::default_dir)
             .ok_or("cannot find your home directory for the cache; pass --cache-dir")?;
         let mut fetcher = Fetcher::new(Cache::new(dir), cli.verbose);
         let albums = resolve_albums(&cli, &rec.entries, &base, &mut fetcher);
@@ -184,6 +190,11 @@ fn run(cli: Cli) -> Result<(), String> {
     } else {
         (HashMap::new(), None)
     };
+
+    let mut scaler = Scaler::new(
+        &cache_dir.unwrap_or_else(|| std::env::temp_dir().join("tracksplitter")),
+        cli.artwork_max_size,
+    );
 
     let width = rec.entries.len().to_string().len().max(2);
     let mut failures = 0;
@@ -238,6 +249,12 @@ fn run(cli: Cli) -> Result<(), String> {
                 .zip(cache.as_ref())
                 .and_then(|(a, f)| f.cache().artwork_path(a))
                 .or(recorded_art)
+                .map(|p| {
+                    scaler.fit(&p, !cli.dry_run).unwrap_or_else(|e| {
+                        eprintln!("[{num}] warning: {e}; embedding artwork at full size");
+                        p
+                    })
+                })
         };
 
         let tags = if cli.format.supports_tags() { build_tags(entry, album, track) } else { Vec::new() };

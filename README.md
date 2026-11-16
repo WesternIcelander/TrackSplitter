@@ -33,6 +33,7 @@ paths in the JSON are read relative to the JSON file.
 | `-b, --bitrate <RATE>` | Bitrate for m4a/mp3 (default `256k`) |
 | `--min-duration <SECS>` | Skip entries shorter than this (for example, partial tracks) |
 | `--no-artwork` | Don't embed artwork |
+| `--artwork-max-size <PX>` | Scale embedded artwork so its longest side is at most this (default `1400`, `0` = no limit) |
 | `-l, --lookup` | Look up album metadata and full-size artwork online (see below) |
 | `--refresh-lookup` | Like `--lookup`, but ignore cached results |
 | `--cache-dir <DIR>` | Use a different cache directory |
@@ -79,6 +80,7 @@ recordings:
 albums/<source>-<id>.json   album metadata, including the full track list
 artwork/<source>-<id>.jpg   full-size cover
 lookups/<checksum>.json     which album a recorded artwork image belongs to
+scaled/<checksum>-<max>.jpg covers scaled down for embedding
 ```
 
 Once an album is cached, any other track from it, in any recording, is tagged
@@ -88,5 +90,8 @@ player: it's matched by name and checked against the cached cover.
 Albums that couldn't be identified aren't searched again for 30 days unless you
 pass `--refresh-lookup`. Delete the directory to clear the cache.
 
-Full-size covers can be several megabytes (iTunes serves up to 3000×3000), and
-that size is added to every track file that embeds them.
+Full-size covers can be several megabytes (iTunes serves up to 3000×3000).
+Before embedding, artwork larger than `--artwork-max-size` (1400 pixels by
+default) is scaled down to a JPEG copy in `scaled/`; the full-size cover in
+`artwork/` is kept unchanged. Use `--artwork-max-size 0` to embed covers at
+full size.

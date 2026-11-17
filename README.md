@@ -282,6 +282,8 @@ lookups/<checksum>.json     which album a recorded artwork image belongs to
 scaled/<checksum>-<max>.jpg covers scaled down for embedding
 artists.json                artist names checked on MusicBrainz and Spotify
 spotify-rate-limit.json     time of the last Spotify request, and any block and its reason
+spotify-requests.log        Spotify requests from the last 48 hours: time, endpoint, status,
+                            and for a 429 its Retry-After and reason
 ```
 
 Once an album is cached, any other track from it, in any recording, is tagged

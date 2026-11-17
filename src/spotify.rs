@@ -131,6 +131,8 @@ pub struct Client {
     /// Shared with other TrackSplitter processes using the same cache: when
     /// the last request was made, and any long rate limit.
     limit_file: PathBuf,
+    /// Where each request is logged (`REQUEST_LOG`).
+    request_log: PathBuf,
     /// Unix time until which Spotify has asked this app to stop.
     blocked_until: Option<u64>,
     /// The reason Spotify gave for it.
@@ -151,6 +153,48 @@ pub const DEFAULT_INTERVAL_MS: u64 = 1000;
 /// TrackSplitter process using that cache), and until when Spotify has asked
 /// for no more requests.
 pub const LIMIT_FILE: &str = "spotify-rate-limit.json";
+/// Every request made to Spotify, one JSON object per line, for working out
+/// its limits after the fact.
+pub const REQUEST_LOG: &str = "spotify-requests.log";
+/// How long entries are kept in the request log (48 hours).
+const LOG_KEEP_SECS: u64 = 48 * 3600;
+
+/// What happened to one request, for the request log.
+#[derive(Default)]
+struct Logged {
+    status: Option<u16>,
+    retry_after: Option<u64>,
+    reason: Option<String>,
+    error: Option<String>,
+}
+
+/// "search track", "albums", "albums/tracks": the endpoint, without IDs.
+fn endpoint_name(url: &str, query: &[(&str, &str)]) -> String {
+    let path = url.trim_start_matches("https://api.spotify.com/v1/");
+    let mut parts = path.split('/').enumerate().filter(|(i, _)| i % 2 == 0).map(|(_, p)| p).collect::<Vec<_>>().join("/");
+    if let Some((_, kind)) = query.iter().find(|(k, _)| *k == "type") {
+        parts = format!("{parts} {kind}");
+    }
+    parts
+}
+
+/// Drop entries older than `LOG_KEEP_SECS`. Only the first line is read
+/// unless it's old enough to go.
+fn trim_log(path: &Path) {
+    let cutoff = unix_ms().saturating_sub(LOG_KEEP_SECS * 1000);
+    let recent = |l: &str| serde_json::from_str::<Value>(l).ok().and_then(|v| v["ms"].as_u64()).is_some_and(|ms| ms >= cutoff);
+    let Ok(f) = std::fs::File::open(path) else { return };
+    let mut first = String::new();
+    if std::io::BufRead::read_line(&mut std::io::BufReader::new(f), &mut first).is_err() || recent(first.trim_end()) {
+        return;
+    }
+    let Ok(text) = std::fs::read_to_string(path) else { return };
+    let kept: String = text.lines().filter(|l| recent(l)).map(|l| format!("{l}\n")).collect();
+    let tmp = path.with_extension("log.tmp");
+    if std::fs::write(&tmp, kept).is_ok() {
+        let _ = std::fs::rename(&tmp, path);
+    }
+}
 
 #[derive(Serialize, Deserialize, Default)]
 #[serde(rename_all = "camelCase")]
@@ -201,6 +245,8 @@ fn with_shared<R>(path: &Path, f: impl FnOnce(&mut Shared) -> R) -> std::io::Res
 impl Client {
     pub fn new(agent: ureq::Agent, creds: Credentials, cache_dir: &Path) -> Self {
         let limit_file = cache_dir.join(LIMIT_FILE);
+        let request_log = cache_dir.join(REQUEST_LOG);
+        trim_log(&request_log);
         let (blocked_until, block_reason) = with_shared(&limit_file, |s| (s.until, s.reason.clone()))
             .ok()
             .filter(|(until, _)| until.is_some_and(|t| t > unix_now()))
@@ -210,6 +256,7 @@ impl Client {
             creds,
             token: None,
             limit_file,
+            request_log,
             blocked_until,
             block_reason,
             last_request: None,
@@ -278,6 +325,34 @@ impl Client {
         self.last_request = Some(Instant::now());
     }
 
+    /// Append a request to the request log. Failures are ignored: the log is
+    /// only for diagnosis.
+    fn log_request(&self, endpoint: &str, r: &Logged) {
+        let ms = unix_ms();
+        let mut entry = serde_json::json!({
+            "time": crate::utc_timestamp(ms),
+            "ms": ms,
+            "pid": std::process::id(),
+            "endpoint": endpoint,
+        });
+        for (k, v) in [
+            ("status", r.status.map(Value::from)),
+            ("retryAfter", r.retry_after.map(Value::from)),
+            ("reason", r.reason.clone().map(Value::from)),
+            ("error", r.error.clone().map(Value::from)),
+        ] {
+            if let Some(v) = v {
+                entry[k] = v;
+            }
+        }
+        // One write per line, in append mode, so processes sharing the log
+        // don't interleave their lines.
+        let line = format!("{entry}\n");
+        if let Ok(mut f) = std::fs::OpenOptions::new().create(true).append(true).open(&self.request_log) {
+            let _ = f.write_all(line.as_bytes());
+        }
+    }
+
     fn token(&mut self) -> Result<String, String> {
         if let Some((t, expires)) = &self.token {
             if Instant::now() < *expires {
@@ -289,16 +364,23 @@ impl Client {
             self.creds.client_id.trim(),
             self.creds.client_secret.trim()
         ));
-        let mut resp = self
+        let resp = self
             .agent
             .post("https://accounts.spotify.com/api/token")
             .config()
             .http_status_as_error(false)
             .build()
             .header("Authorization", &format!("Basic {basic}"))
-            .send_form([("grant_type", "client_credentials")])
-            .map_err(|e| format!("Spotify login failed: {e}"))?;
+            .send_form([("grant_type", "client_credentials")]);
+        let mut resp = match resp {
+            Ok(r) => r,
+            Err(e) => {
+                self.log_request("token", &Logged { error: Some(e.to_string()), ..Logged::default() });
+                return Err(format!("Spotify login failed: {e}"));
+            }
+        };
         let status = resp.status().as_u16();
+        self.log_request("token", &Logged { status: Some(status), ..Logged::default() });
         let v: Value = resp.body_mut().read_json().map_err(|e| format!("Spotify login failed: {e}"))?;
         let Some(token) = v["access_token"].as_str() else {
             let why = v["error_description"].as_str().or(v["error"].as_str()).unwrap_or("no token");
@@ -327,6 +409,7 @@ impl Client {
                 ));
             }
             let token = self.token()?;
+            let endpoint = endpoint_name(url, query);
             let mut req = self
                 .agent
                 .get(url)
@@ -340,25 +423,39 @@ impl Client {
             for (k, v) in query {
                 req = req.query(*k, *v);
             }
-            let mut resp = req.call().map_err(|e| e.to_string())?;
-            match resp.status().as_u16() {
-                200 => return resp.body_mut().read_json::<Value>().map_err(|e| e.to_string()),
+            let mut resp = match req.call() {
+                Ok(r) => r,
+                Err(e) => {
+                    self.log_request(&endpoint, &Logged { error: Some(e.to_string()), ..Logged::default() });
+                    return Err(e.to_string());
+                }
+            };
+            let status = resp.status().as_u16();
+            if status == 200 {
+                self.log_request(&endpoint, &Logged { status: Some(status), ..Logged::default() });
+                return resp.body_mut().read_json::<Value>().map_err(|e| e.to_string());
+            }
+            let retry_after = resp
+                .headers()
+                .get("retry-after")
+                .and_then(|v| v.to_str().ok())
+                .and_then(|v| v.trim().parse::<u64>().ok());
+            // Since July 2026 a used-up quota says so in the body:
+            // {"error": {"reason": "QUOTA_EXCEEDED", ...}}.
+            let reason = resp
+                .body_mut()
+                .read_json::<Value>()
+                .ok()
+                .and_then(|v| v["error"]["reason"].as_str().map(str::to_string))
+                .filter(|r| !r.is_empty());
+            self.log_request(
+                &endpoint,
+                &Logged { status: Some(status), retry_after, reason: reason.clone(), ..Logged::default() },
+            );
+            match status {
                 401 if attempt == 0 => self.token = None,
                 429 if attempt == 0 => {
-                    let wait = resp
-                        .headers()
-                        .get("retry-after")
-                        .and_then(|v| v.to_str().ok())
-                        .and_then(|v| v.trim().parse::<u64>().ok())
-                        .unwrap_or(5);
-                    // Since July 2026 a used-up quota says so in the body:
-                    // {"error": {"reason": "QUOTA_EXCEEDED", ...}}.
-                    let reason = resp
-                        .body_mut()
-                        .read_json::<Value>()
-                        .ok()
-                        .and_then(|v| v["error"]["reason"].as_str().map(str::to_string))
-                        .filter(|r| !r.is_empty());
+                    let wait = retry_after.unwrap_or(5);
                     if wait > MAX_RETRY_AFTER {
                         let text = reason_text(reason.as_deref());
                         self.block(wait, reason);
@@ -527,6 +624,50 @@ mod tests {
         let mut c = Client::new(ureq::Agent::new_with_defaults(), creds, dir);
         c.set_interval(Duration::from_millis(interval_ms));
         c
+    }
+
+    #[test]
+    fn names_endpoints_without_ids() {
+        assert_eq!(endpoint_name("https://api.spotify.com/v1/search", &[("q", "x"), ("type", "artist")]), "search artist");
+        assert_eq!(endpoint_name("https://api.spotify.com/v1/albums/abc123", &[]), "albums");
+        assert_eq!(endpoint_name("https://api.spotify.com/v1/albums/abc123/tracks", &[("limit", "50")]), "albums/tracks");
+    }
+
+    #[test]
+    fn logs_each_request_on_its_own_line() {
+        let dir = std::env::temp_dir().join(format!("tracksplitter-reqlog-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let c = client(&dir, 0);
+        c.log_request("search track", &Logged { status: Some(200), ..Logged::default() });
+        c.log_request(
+            "albums",
+            &Logged { status: Some(429), retry_after: Some(44_000), reason: Some("QUOTA_EXCEEDED".into()), ..Logged::default() },
+        );
+        let text = std::fs::read_to_string(dir.join(REQUEST_LOG)).unwrap();
+        let lines: Vec<Value> = text.lines().map(|l| serde_json::from_str(l).unwrap()).collect();
+        assert_eq!(lines.len(), 2);
+        assert_eq!(lines[0]["endpoint"], "search track");
+        assert_eq!(lines[0]["status"], 200);
+        assert!(lines[0].get("retryAfter").is_none());
+        assert_eq!(lines[1]["retryAfter"], 44_000);
+        assert_eq!(lines[1]["reason"], "QUOTA_EXCEEDED");
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn trims_log_entries_older_than_48_hours() {
+        let dir = std::env::temp_dir().join(format!("tracksplitter-logtrim-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join(REQUEST_LOG);
+        let now = unix_ms();
+        let old = now - 49 * 3600 * 1000;
+        let recent = now - 47 * 3600 * 1000;
+        std::fs::write(&path, format!("{{\"ms\":{old}}}\n{{\"ms\":{recent}}}\n{{\"ms\":{now}}}\n")).unwrap();
+        trim_log(&path);
+        assert_eq!(std::fs::read_to_string(&path).unwrap(), format!("{{\"ms\":{recent}}}\n{{\"ms\":{now}}}\n"));
+        trim_log(&path);
+        assert_eq!(std::fs::read_to_string(&path).unwrap().lines().count(), 2, "nothing more to drop");
+        std::fs::remove_dir_all(&dir).unwrap();
     }
 
     #[test]

@@ -274,6 +274,11 @@ pub(crate) fn spotify_notice(fetcher: Option<&Fetcher>, report: &mut Report) {
     }
 }
 
+/// "2026-11-17 16:55:03.123" for a Unix time in milliseconds (UTC).
+pub(crate) fn utc_timestamp(ms: u64) -> String {
+    format!("{}:{:02}.{:03}", utc_time(ms / 1000), ms / 1000 % 60, ms % 1000)
+}
+
 /// "2026-11-17 16:55" for a Unix time.
 fn utc_time(secs: u64) -> String {
     // Days since 1970-01-01 to a civil date (Howard Hinnant's algorithm).
@@ -1077,6 +1082,7 @@ mod tag_tests {
         assert_eq!(utc_time(0), "1970-01-01 00:00");
         assert_eq!(utc_time(1_795_392_900), "2026-11-23 00:15");
         assert_eq!(utc_time(951_782_400), "2000-02-29 00:00");
+        assert_eq!(utc_timestamp(1_795_392_903_045), "2026-11-23 00:15:03.045");
         assert_eq!(spotify::wait_text(44_000), "12 h 13 min");
         assert_eq!(spotify::wait_text(90), "2 min");
     }

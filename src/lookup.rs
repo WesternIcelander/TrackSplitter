@@ -7,7 +7,7 @@
 //! next track from the same album, in any recording, needs no network access.
 
 use crate::cache::{
-    checksum, normalize, normalize_title, now, strip_brackets, AlbumInfo, ArtworkInfo, Cache, DiscInfo, TrackInfo,
+    checksum, normalize, normalize_title, now, strip_brackets, AlbumInfo, MISS_TTL_SECS, ArtworkInfo, Cache, DiscInfo, TrackInfo,
 };
 use crate::spotify::{self, Credentials, Hit};
 use image::{imageops::FilterType, DynamicImage, ImageFormat};
@@ -361,6 +361,118 @@ impl Fetcher {
         } else {
             not_found(format!("no matching album found ({})", errors.join("; ")))
         }
+    }
+
+    /// Fill in an album's missing ISRCs from the same album on Deezer, along
+    /// with its barcode and label if those are missing too. Apple's search API
+    /// has no ISRCs, and Spotify's album listings don't either. Returns the
+    /// updated album, saved to the cache, and how many ISRCs were added; None
+    /// when there's nothing to do. An album is checked at most once every 30
+    /// days (unless `refresh`), or again after a network error.
+    pub fn complete_isrcs(&mut self, album: &AlbumInfo, refresh: bool) -> Option<(AlbumInfo, usize)> {
+        if album.source == "Deezer" || album.tracks.iter().all(|t| t.isrc.is_some()) {
+            return None;
+        }
+        if !refresh && album.isrcs_checked_at.is_some_and(|t| now().saturating_sub(t) < MISS_TTL_SECS) {
+            return None;
+        }
+        let mut updated = album.clone();
+        let added = match self.deezer_isrcs(&mut updated) {
+            Ok(n) => n,
+            Err(e) => {
+                self.log(&format!("Deezer ISRCs for {} - {}: {e}", album.artist, album.title));
+                return None;
+            }
+        };
+        updated.isrcs_checked_at = Some(now());
+        if let Err(e) = self.cache.save_album(&mut updated) {
+            err!("warning: {e}");
+        }
+        Some((updated, added))
+    }
+
+    /// Find `album` on Deezer and copy the ISRCs it's missing. The Deezer album
+    /// must have the same name and number of tracks, and its cover must match;
+    /// with no cover to compare, the artist and every track title must match.
+    /// Each ISRC is copied only to the track with the same disc, number and
+    /// title.
+    fn deezer_isrcs(&self, album: &mut AlbumInfo) -> Result<usize, String> {
+        let print = from_hex(&album.fingerprint).filter(|p| !p.is_empty()).or_else(|| {
+            let path = self.cache.artwork_path(album)?;
+            Some(fingerprint(&image::open(path).ok()?))
+        });
+        let title = strip_store_suffix(&album.title);
+        // Last, the album name alone: services can spell the artist
+        // differently ("しゃろう" on iTunes is "Sharou" on Deezer). Only with a
+        // cover to compare.
+        let mut queries = vec![
+            format!("artist:\"{}\" album:\"{title}\"", album.artist),
+            format!("{} {title}", album.artist),
+        ];
+        if print.is_some() {
+            queries.push(title.clone());
+        }
+        let mut seen = HashSet::new();
+        for query in &queries {
+            for cand in self.search_deezer(query)? {
+                let label = format!("Deezer ISRCs: {} - {}", cand.artist, cand.album);
+                if !seen.insert(cand.id.clone()) || !same_album(&cand.album, &album.title) {
+                    continue;
+                }
+                let same_artist = normalize(&cand.artist) == normalize(&album.artist);
+                match &print {
+                    Some(print) => match self.download_image(&cand.thumb_url) {
+                        Ok((thumb, ..)) if distance(print, &fingerprint(&thumb)) <= MATCH_THRESHOLD => {}
+                        Ok(_) => {
+                            self.log(&format!("{label}: cover differs"));
+                            continue;
+                        }
+                        Err(e) => {
+                            self.log(&format!("{label}: cover download failed: {e}"));
+                            continue;
+                        }
+                    },
+                    None if !same_artist => continue,
+                    None => {}
+                }
+                let found = self.deezer_details(&cand.id)?;
+                if found.tracks.len() != album.tracks.len() {
+                    self.log(&format!(
+                        "{label}: {} tracks instead of {}",
+                        found.tracks.len(),
+                        album.tracks.len()
+                    ));
+                    continue;
+                }
+                let partner = |t: &TrackInfo| {
+                    found.tracks.iter().find(|f| f.disc == t.disc && f.number == t.number && titles_match(&f.title, &t.title))
+                };
+                let matching = album.tracks.iter().filter(|t| partner(t).is_some()).count();
+                let needed = if print.is_some() { album.tracks.len().div_ceil(2) } else { album.tracks.len() };
+                if matching < needed {
+                    self.log(&format!("{label}: only {matching} of {} track titles match", album.tracks.len()));
+                    continue;
+                }
+                let isrcs: Vec<Option<String>> =
+                    album.tracks.iter().map(|t| partner(t).and_then(|f| f.isrc.clone())).collect();
+                let mut added = 0;
+                for (t, isrc) in album.tracks.iter_mut().zip(isrcs) {
+                    if t.isrc.is_none() && isrc.is_some() {
+                        t.isrc = isrc;
+                        added += 1;
+                    }
+                }
+                if album.barcode.is_none() {
+                    album.barcode = found.barcode;
+                }
+                if album.label.is_none() {
+                    album.label = found.label;
+                }
+                self.log(&format!("{label}: same album, {added} ISRC(s) added"));
+                return Ok(added);
+            }
+        }
+        Ok(0)
     }
 
     /// Download the full-size cover and save everything to the cache.
@@ -982,6 +1094,7 @@ impl AlbumInfo {
             aliases: Vec::new(),
             name_only: false,
             fetched_at: 0,
+            isrcs_checked_at: None,
         }
     }
 }
@@ -1045,8 +1158,11 @@ fn pick_artist<'a>(q: &Query<'a>) -> &'a str {
 pub fn strip_store_suffix(album: &str) -> String {
     let t = album.trim();
     for suffix in [" - EP", " - Single"] {
-        if t.len() > suffix.len() && t[t.len() - suffix.len()..].eq_ignore_ascii_case(suffix) {
-            return t[..t.len() - suffix.len()].trim_end().to_string();
+        // `get` rather than indexing: the cut may fall inside a multi-byte
+        // character, as in Japanese names.
+        let cut = t.len().saturating_sub(suffix.len());
+        if cut > 0 && t.get(cut..).is_some_and(|end| end.eq_ignore_ascii_case(suffix)) {
+            return t[..cut].trim_end().to_string();
         }
     }
     t.to_string()
@@ -1118,6 +1234,13 @@ fn name_score(c: &Candidate, artist: &str, album: &str, clean_album: &str) -> f3
     album_score * 2.0 + overlap(&c.artist, artist)
 }
 
+/// Track titles that are the same, ignoring a bracketed suffix on one side
+/// ("Song" and "Song (Remastered)").
+fn titles_match(a: &str, b: &str) -> bool {
+    normalize_title(a) == normalize_title(b)
+        || normalize_title(&strip_brackets(a)) == normalize_title(&strip_brackets(b))
+}
+
 fn aspect(img: &DynamicImage) -> f32 {
     img.width() as f32 / img.height().max(1) as f32
 }
@@ -1185,6 +1308,22 @@ mod tests {
         assert!(same_album("Retox - EP", "Retox"));
         assert!(same_album("RETOX", "Retox - ep"));
         assert!(!same_album("Retox - EP", "Retox Deluxe"));
+    }
+
+    #[test]
+    fn store_suffix_with_non_ascii_names() {
+        assert_eq!(strip_store_suffix("ポジティ部vsネガティ部"), "ポジティ部vsネガティ部");
+        assert_eq!(strip_store_suffix("ナーヴ・インパルス - EP"), "ナーヴ・インパルス");
+        assert_eq!(strip_store_suffix("ポ"), "ポ");
+        assert_eq!(strip_store_suffix("Offer - Single"), "Offer");
+    }
+
+    #[test]
+    fn track_titles_match_despite_suffixes() {
+        assert!(titles_match("Zero Talking", "zero talking"));
+        assert!(titles_match("Suite, Pt. 2", "Suite, Part 2"));
+        assert!(titles_match("Song (Remastered)", "Song"));
+        assert!(!titles_match("Song", "Other Song"));
     }
 
     #[test]

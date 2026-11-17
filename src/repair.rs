@@ -405,10 +405,33 @@ struct Identifier {
     by_apple_id: HashMap<String, Result<Rc<AlbumInfo>, String>>,
     by_cover: HashMap<String, Result<Rc<AlbumInfo>, String>>,
     by_name: HashMap<String, Rc<AlbumInfo>>,
+    /// Albums whose missing ISRCs were looked for on Deezer, by key.
+    completed: HashMap<String, Rc<AlbumInfo>>,
 }
 
 impl Identifier {
+    /// Identify the file's album, then (when online) fill in its missing
+    /// ISRCs from Deezer.
     fn identify(
+        &mut self,
+        f: &mut Fetcher,
+        info: &FileInfo,
+        offline: bool,
+        refresh: bool,
+    ) -> Result<(Rc<AlbumInfo>, Matched), String> {
+        let (album, matched) = self.find(f, info, offline, refresh)?;
+        if offline {
+            return Ok((album, matched));
+        }
+        let album = self
+            .completed
+            .entry(album.key.clone())
+            .or_insert_with(|| crate::completed_album(f, &album, refresh))
+            .clone();
+        Ok((album, matched))
+    }
+
+    fn find(
         &mut self,
         f: &mut Fetcher,
         info: &FileInfo,

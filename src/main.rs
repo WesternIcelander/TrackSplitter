@@ -288,7 +288,13 @@ fn run(cli: SplitArgs) -> Result<(), String> {
     let cache_dir = cli.common.cache_dir.clone().or_else(Cache::default_dir);
     let mut fetcher = make_fetcher(&cli.common, &mut report);
     let albums = match fetcher.as_mut() {
-        Some(f) => resolve_albums(&cli.common, &rec.entries, &base, f),
+        Some(f) => {
+            let mut albums = resolve_albums(&cli.common, &rec.entries, &base, f);
+            if !cli.common.dry_run {
+                complete_isrcs(&mut albums, f, cli.common.refresh_lookup);
+            }
+            albums
+        }
         None => Vec::new(),
     };
     let cache = fetcher;
@@ -617,6 +623,32 @@ fn query(entry: &Entry) -> Query<'_> {
 /// up by it (once per distinct image). Entries without artwork reuse an album
 /// identified under the same artist and album name, in this recording or in
 /// the cache.
+/// Fill in missing ISRCs of each identified album from Deezer (see
+/// `Fetcher::complete_isrcs`), once per album.
+fn complete_isrcs(albums: &mut [Result<Resolved, String>], fetcher: &mut Fetcher, refresh: bool) {
+    let mut done: HashMap<String, Rc<AlbumInfo>> = HashMap::new();
+    for r in albums.iter_mut().flatten() {
+        let album = done
+            .entry(r.album.key.clone())
+            .or_insert_with(|| completed_album(fetcher, &r.album, refresh))
+            .clone();
+        r.album = album;
+    }
+}
+
+/// `album` with its missing ISRCs filled in from Deezer, if any were found.
+pub(crate) fn completed_album(fetcher: &mut Fetcher, album: &Rc<AlbumInfo>, refresh: bool) -> Rc<AlbumInfo> {
+    match fetcher.complete_isrcs(album, refresh) {
+        Some((updated, added)) => {
+            if added > 0 {
+                out!("album: {} - {}: {added} ISRC(s) added from Deezer", updated.artist, updated.title);
+            }
+            Rc::new(updated)
+        }
+        None => album.clone(),
+    }
+}
+
 fn resolve_albums(
     cli: &Common,
     entries: &[Entry],

@@ -15,7 +15,7 @@ use std::path::{Path, PathBuf};
 use std::time::{SystemTime, UNIX_EPOCH};
 
 /// How long a failed lookup is remembered before searching again.
-const MISS_TTL_SECS: u64 = 30 * 24 * 60 * 60;
+pub const MISS_TTL_SECS: u64 = 30 * 24 * 60 * 60;
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct AlbumInfo {
@@ -52,6 +52,9 @@ pub struct AlbumInfo {
     pub name_only: bool,
     /// Unix time of the online lookup.
     pub fetched_at: u64,
+    /// Unix time missing ISRCs were last looked for on Deezer.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub isrcs_checked_at: Option<u64>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -339,6 +342,7 @@ mod tests {
             aliases: vec![],
             name_only: false,
             fetched_at: 0,
+            isrcs_checked_at: None,
         }
     }
 

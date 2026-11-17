@@ -129,7 +129,7 @@ TrackSplitter also identifies each album online and adds what it finds:
 - release date, genre, copyright, label, barcode and ISRC, when the source has
   them. In .m4a files, ISRC, label and barcode are stored as
   `----:com.apple.iTunes:ISRC`, `LABEL` and `BARCODE`, the convention used by
-  iTunes, MusicBrainz Picard, foobar2000 and Mp3tag.
+  iTunes, MusicBrainz Picard, foobar2000 and Mp3tag. See [ISRCs](#isrcs).
 - album artist, if the player didn't supply one
 - the full-size cover in place of the recorded artwork
 
@@ -206,6 +206,21 @@ then Spotify's default.
 Spotify covers are at most 640×640, so a larger matching cover is looked for on
 iTunes (by name) and Deezer (by ISRC). Spotify doesn't provide genres or
 labels to apps like this one, and gives an ISRC only for the matched track.
+
+### ISRCs
+
+Apple's search API has no ISRCs, and Spotify gives only the matched track's. So
+when an album from iTunes, Spotify or MusicBrainz is missing ISRCs, the same
+album is looked up on Deezer and its ISRCs copied, along with the barcode and
+label if those are missing too. Deezer's album must have the same name and
+number of tracks, and its cover must match the album's; with no cover to
+compare, the artist and every track title must match as well. Each ISRC goes
+only to the track with the same disc, number and title.
+
+This happens once per album, and the result is cached. Albums Deezer doesn't
+have are tried again after 30 days, or right away with `--refresh-lookup`.
+Some releases, especially smaller Japanese ones, aren't on Deezer at all, and
+their tracks get no ISRC.
 
 The only data sent to these services is the artist and album name, plus the
 track title for Spotify.

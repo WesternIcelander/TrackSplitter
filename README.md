@@ -143,7 +143,9 @@ the file's own artist list:
   longest first: `Earth, Wind & Fire, Neko Hacker` is tried whole, then
   `Earth, Wind & Fire` (an artist), then `Neko Hacker`. A piece only counts
   when Spotify has an artist with exactly that name, and the list is only
-  split when every piece is confirmed. Each name's result is cached.
+  split when every piece is confirmed. Each name's result is cached, along
+  with every artist a search returns. Searching for a whole list often finds
+  its members too, so the rest of the split needs no more searches.
 
 Repair adds the tag to files without one; `--overwrite-tags` replaces it.
 

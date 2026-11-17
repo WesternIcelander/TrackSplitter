@@ -137,16 +137,22 @@ impl Fetcher {
             return Ok(r.found);
         }
         let client = self.spotify.as_mut().ok_or("Spotify isn't set up")?;
+        // Every artist a search returns is remembered, not just the one asked
+        // about: searching for a whole list ("Pure 100%, Cenji, juu") often
+        // turns up its members, so splitting it needs no further searches.
+        let mut seen = Vec::new();
         let mut found = false;
         for lang in spotify::languages() {
-            if client.artist_exists(name, lang.as_deref())? {
-                found = true;
+            let names = client.search_artists(name, lang.as_deref())?;
+            found = names.iter().any(|n| normalize(n) == key);
+            seen.extend(names);
+            if found {
                 break;
             }
         }
         self.log(&format!("Spotify artist \"{name}\": {}", if found { "found" } else { "not found" }));
         if let Some(names) = self.artist_names.as_mut() {
-            names.insert(key, ArtistRecord { found, checked_at: now() });
+            remember_artists(names, key, found, &seen, now());
             if let Err(e) = self.cache.save_artist_names(names) {
                 err!("warning: {e}");
             }
@@ -1315,6 +1321,18 @@ fn name_score(c: &Candidate, artist: &str, album: &str, clean_album: &str) -> f3
     album_score * 2.0 + overlap(&c.artist, artist)
 }
 
+/// Record the result of searching for the artist `key`, along with every
+/// artist name the search returned.
+fn remember_artists(names: &mut BTreeMap<String, ArtistRecord>, key: String, found: bool, seen: &[String], checked_at: u64) {
+    for n in seen {
+        let k = normalize(n);
+        if !k.is_empty() {
+            names.insert(k, ArtistRecord { found: true, checked_at });
+        }
+    }
+    names.insert(key, ArtistRecord { found, checked_at });
+}
+
 /// The splitting behind `Fetcher::split_artist_list`, with `exists` telling
 /// whether a name is an artist.
 fn split_known_artists(
@@ -1448,6 +1466,16 @@ mod tests {
         assert_eq!(split("Neko Hacker"), None);
         assert!(!asked.contains(&"Wind & Fire".to_string()), "never cut through a known name");
         assert!(split_known_artists("A, B", |_| Err("offline".into())).is_err());
+    }
+
+    #[test]
+    fn remembers_every_artist_a_search_returns() {
+        let mut names = BTreeMap::new();
+        let seen = ["Pure 100%".to_string(), "Cenji".to_string(), "juu".to_string()];
+        remember_artists(&mut names, normalize("Pure 100%, Cenji, juu"), false, &seen, 5);
+        assert!(!names[&normalize("Pure 100%, Cenji, juu")].found);
+        assert!(names[&normalize("Cenji")].found && names[&normalize("juu")].found);
+        assert_eq!(names.len(), 4);
     }
 
     #[test]

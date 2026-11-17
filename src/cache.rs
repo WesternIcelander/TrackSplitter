@@ -158,11 +158,15 @@ pub struct Cache {
     dir: PathBuf,
 }
 
-/// Whether Spotify has an artist with this exact name, by normalized name.
+/// Whether an artist with this exact name exists, by normalized name.
 /// Kept in `artists.json`; names not found are checked again after 30 days.
 #[derive(Debug, Clone, Copy, Serialize, Deserialize)]
 pub struct ArtistRecord {
     pub found: bool,
+    /// Whether Spotify was asked too. A miss from MusicBrainz alone is
+    /// checked again on Spotify once it's available.
+    #[serde(default)]
+    pub spotify: bool,
     pub checked_at: u64,
 }
 

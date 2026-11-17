@@ -139,13 +139,14 @@ the file's own artist list:
 - A comma without a space always separates names (Sidify's
   `Earth, Wind & Fire,Someone` is two artists).
 - A list joined with ", " is ambiguous, since names like `Earth, Wind & Fire`
-  contain ", " too. With Spotify set up, the names are checked on Spotify,
+  contain ", " too. The names are checked on MusicBrainz (by name or alias),
   longest first: `Earth, Wind & Fire, Neko Hacker` is tried whole, then
-  `Earth, Wind & Fire` (an artist), then `Neko Hacker`. A piece only counts
-  when Spotify has an artist with exactly that name, and the list is only
-  split when every piece is confirmed. Each name's result is cached, along
-  with every artist a search returns. Searching for a whole list often finds
-  its members too, so the rest of the split needs no more searches.
+  `Earth, Wind & Fire` (an artist), then `Neko Hacker`. A name MusicBrainz
+  doesn't have is checked on Spotify, if it's set up. A piece only counts
+  when there's an artist with exactly that name, and the list is only split
+  when every piece is confirmed. Each name's result is cached, along with
+  every artist a search returns. A miss is checked again after 30 days, or
+  on Spotify once Spotify is available.
 
 Repair adds the tag to files without one; `--overwrite-tags` replaces it.
 
@@ -278,7 +279,7 @@ albums/<source>-<id>.json   album metadata, including the full track list
 artwork/<source>-<id>.jpg   full-size cover
 lookups/<checksum>.json     which album a recorded artwork image belongs to
 scaled/<checksum>-<max>.jpg covers scaled down for embedding
-artists.json                artist names checked on Spotify
+artists.json                artist names checked on MusicBrainz and Spotify
 spotify-rate-limit.json     time of the last Spotify request, and any block and its reason
 ```
 

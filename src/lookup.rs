@@ -106,25 +106,23 @@ impl Fetcher {
     /// Split an artist list joined with ", " ("Ferst, Nila") into the artists
     /// it names, without breaking up names that contain ", " themselves
     /// ("Earth, Wind & Fire"). From the left, the longest run of pieces that
-    /// is an artist on Spotify is taken, then the rest is split the same way.
-    /// None unless every piece is confirmed and there are at least two
-    /// artists, or when Spotify isn't set up.
+    /// is a known artist is taken, then the rest is split the same way. None
+    /// unless every piece is confirmed and there are at least two artists.
     pub fn split_artist_list(&mut self, s: &str) -> Option<Vec<String>> {
-        if !self.spotify_ready() {
-            return None;
-        }
         let result = split_known_artists(s, |name| self.artist_exists(name));
         match result {
             Ok(names) => names,
             Err(e) => {
-                self.log(&format!("Spotify artist search for \"{s}\": {e}"));
+                self.log(&format!("artist search for \"{s}\": {e}"));
                 None
             }
         }
     }
 
-    /// Whether Spotify has an artist with exactly this name, in any of the
-    /// languages names are compared in. Results are cached.
+    /// Whether there's an artist with exactly this name: on MusicBrainz (by
+    /// name or alias), or failing that on Spotify, if it's set up and not
+    /// rate limiting, in any of the languages names are compared in. Results
+    /// are cached, along with every other artist the searches turn up.
     fn artist_exists(&mut self, name: &str) -> Result<bool, String> {
         let key = normalize(name);
         if key.is_empty() {
@@ -133,31 +131,63 @@ impl Fetcher {
         if self.artist_names.is_none() {
             self.artist_names = Some(self.cache.artist_names());
         }
-        if let Some(r) = self.artist_names.as_ref().and_then(|m| m.get(&key)).filter(|r| r.is_fresh()) {
-            return Ok(r.found);
+        let cached = self.artist_names.as_ref().and_then(|m| m.get(&key)).copied().filter(|r| r.is_fresh());
+        if cached.is_some_and(|r| r.found) {
+            return Ok(true);
         }
-        let client = self.spotify.as_mut().ok_or("Spotify isn't set up")?;
-        // Every artist a search returns is remembered, not just the one asked
-        // about: searching for a whole list ("Pure 100%, Cenji, juu") often
-        // turns up its members, so splitting it needs no further searches.
+        let spotify = self.spotify_ready();
+        // A recent miss stands unless Spotify can be asked now and wasn't then.
+        if cached.is_some_and(|r| r.spotify || !spotify) {
+            return Ok(false);
+        }
         let mut seen = Vec::new();
         let mut found = false;
-        for lang in spotify::languages() {
-            let names = client.search_artists(name, lang.as_deref())?;
-            found = names.iter().any(|n| normalize(n) == key);
-            seen.extend(names);
-            if found {
-                break;
+        let mut error = None;
+        if cached.is_none() {
+            match self.musicbrainz_artists(name) {
+                Ok(names) => {
+                    found = names.iter().any(|n| normalize(n) == key);
+                    seen.extend(names);
+                    self.log(&format!("MusicBrainz artist \"{name}\": {}", found_text(found)));
+                }
+                Err(e) => error = Some(format!("MusicBrainz: {e}")),
             }
         }
-        self.log(&format!("Spotify artist \"{name}\": {}", if found { "found" } else { "not found" }));
+        if !found && spotify {
+            let client = self.spotify.as_mut().ok_or("Spotify isn't set up")?;
+            // Searching for a whole list ("Pure 100%, Cenji, juu") on Spotify
+            // often turns up its members too.
+            for lang in spotify::languages() {
+                let names = client.search_artists(name, lang.as_deref())?;
+                found = names.iter().any(|n| normalize(n) == key);
+                seen.extend(names);
+                if found {
+                    break;
+                }
+            }
+            self.log(&format!("Spotify artist \"{name}\": {}", found_text(found)));
+        }
+        if let (Some(e), false) = (error, found) {
+            // Not a reliable miss: don't cache it.
+            return Err(e);
+        }
         if let Some(names) = self.artist_names.as_mut() {
-            remember_artists(names, key, found, &seen, now());
+            remember_artists(names, key, found, spotify, &seen, now());
             if let Err(e) = self.cache.save_artist_names(names) {
                 err!("warning: {e}");
             }
         }
         Ok(found)
+    }
+
+    /// Names (and aliases) of artists MusicBrainz finds for `name`.
+    fn musicbrainz_artists(&mut self, name: &str) -> Result<Vec<String>, String> {
+        let q = lucene_escape(name);
+        let v = self.musicbrainz(
+            "https://musicbrainz.org/ws/2/artist",
+            &[("query", &format!("artist:\"{q}\" OR alias:\"{q}\"")), ("fmt", "json"), ("limit", "10")],
+        )?;
+        Ok(musicbrainz_artist_names(&v))
     }
 
     /// Whether Spotify is set up and not rate limiting this app.
@@ -995,14 +1025,16 @@ impl Fetcher {
 
     /// MusicBrainz allows one request per second and answers 503 when rate limiting.
     fn musicbrainz(&mut self, url: &str, query: &[(&str, &str)]) -> Result<Value, String> {
-        for attempt in 0..2 {
+        // MusicBrainz allows about one request a second and answers 503 when
+        // busy; back off further each time.
+        const GAPS_MS: [u64; 4] = [1100, 3000, 6000, 12000];
+        for (attempt, gap) in GAPS_MS.into_iter().enumerate() {
             if let Some(last) = self.last_musicbrainz {
-                let gap = Duration::from_millis(if attempt == 0 { 1100 } else { 3000 });
-                std::thread::sleep(gap.saturating_sub(last.elapsed()));
+                std::thread::sleep(Duration::from_millis(gap).saturating_sub(last.elapsed()));
             }
             self.last_musicbrainz = Some(Instant::now());
             match self.get_json(url, query) {
-                Err(e) if attempt == 0 && e.contains("503") => continue,
+                Err(e) if attempt + 1 < GAPS_MS.len() && e.contains("503") => continue,
                 r => return r,
             }
         }
@@ -1326,16 +1358,42 @@ fn name_score(c: &Candidate, artist: &str, album: &str, clean_album: &str) -> f3
     album_score * 2.0 + overlap(&c.artist, artist)
 }
 
-/// Record the result of searching for the artist `key`, along with every
-/// artist name the search returned.
-fn remember_artists(names: &mut BTreeMap<String, ArtistRecord>, key: String, found: bool, seen: &[String], checked_at: u64) {
+/// Record the result of searching for the artist `key` (`spotify`: whether
+/// Spotify was among the sources asked), along with every artist name the
+/// searches returned.
+fn remember_artists(
+    names: &mut BTreeMap<String, ArtistRecord>,
+    key: String,
+    found: bool,
+    spotify: bool,
+    seen: &[String],
+    checked_at: u64,
+) {
     for n in seen {
         let k = normalize(n);
         if !k.is_empty() {
-            names.insert(k, ArtistRecord { found: true, checked_at });
+            names.insert(k, ArtistRecord { found: true, spotify, checked_at });
         }
     }
-    names.insert(key, ArtistRecord { found, checked_at });
+    names.insert(key, ArtistRecord { found, spotify, checked_at });
+}
+
+/// Artist names in a MusicBrainz artist search result, with their aliases.
+/// Search hints (common misspellings) aren't names.
+fn musicbrainz_artist_names(v: &Value) -> Vec<String> {
+    let mut names = Vec::new();
+    for a in array(v, "artists") {
+        names.push(str_of(&a["name"]));
+        for alias in array(a, "aliases").filter(|al| al["type"] != "Search hint") {
+            names.push(str_of(&alias["name"]));
+        }
+    }
+    names.retain(|n| !n.is_empty());
+    names
+}
+
+fn found_text(found: bool) -> &'static str {
+    if found { "found" } else { "not found" }
 }
 
 /// The splitting behind `Fetcher::split_artist_list`, with `exists` telling
@@ -1477,10 +1535,37 @@ mod tests {
     fn remembers_every_artist_a_search_returns() {
         let mut names = BTreeMap::new();
         let seen = ["Pure 100%".to_string(), "Cenji".to_string(), "juu".to_string()];
-        remember_artists(&mut names, normalize("Pure 100%, Cenji, juu"), false, &seen, 5);
+        remember_artists(&mut names, normalize("Pure 100%, Cenji, juu"), false, true, &seen, 5);
         assert!(!names[&normalize("Pure 100%, Cenji, juu")].found);
         assert!(names[&normalize("Cenji")].found && names[&normalize("juu")].found);
         assert_eq!(names.len(), 4);
+    }
+
+    #[test]
+    fn reads_musicbrainz_artist_names_and_aliases() {
+        let v: Value = serde_json::from_str(
+            r#"{"artists": [
+                {"name": "Earth, Wind & Fire", "aliases": [
+                    {"name": "EWF", "type": "Artist name"},
+                    {"name": "Earth Wind and Fyre", "type": "Search hint"}]},
+                {"name": "しゃろう", "aliases": [{"name": "Sharou", "type": null}]},
+                {"name": ""}
+            ]}"#,
+        )
+        .unwrap();
+        assert_eq!(musicbrainz_artist_names(&v), ["Earth, Wind & Fire", "EWF", "しゃろう", "Sharou"]);
+    }
+
+    #[test]
+    #[ignore = "uses the network"]
+    fn live_musicbrainz_artist_split() {
+        let dir = std::env::temp_dir().join(format!("tracksplitter-mbartists-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let mut f = Fetcher::new(Cache::new(dir.clone()), true, None);
+        assert_eq!(f.split_artist_list("Earth, Wind & Fire, Neko Hacker").unwrap(), ["Earth, Wind & Fire", "Neko Hacker"]);
+        assert_eq!(f.split_artist_list("Pure 100%, Cenji, juu").unwrap(), ["Pure 100%", "Cenji", "juu"]);
+        assert_eq!(f.split_artist_list("Earth, Wind & Fire"), None);
+        std::fs::remove_dir_all(&dir).unwrap();
     }
 
     #[test]

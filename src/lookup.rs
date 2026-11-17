@@ -91,7 +91,7 @@ impl Fetcher {
             .timeout_global(Some(Duration::from_secs(30)))
             .build();
         let agent: ureq::Agent = config.into();
-        let spotify = spotify.map(|c| spotify::Client::new(agent.clone(), c));
+        let spotify = spotify.map(|c| spotify::Client::new(agent.clone(), c, cache.dir()));
         Fetcher {
             agent,
             cache,
@@ -110,7 +110,9 @@ impl Fetcher {
     /// None unless every piece is confirmed and there are at least two
     /// artists, or when Spotify isn't set up.
     pub fn split_artist_list(&mut self, s: &str) -> Option<Vec<String>> {
-        self.spotify.as_ref()?;
+        if !self.spotify_ready() {
+            return None;
+        }
         let result = split_known_artists(s, |name| self.artist_exists(name));
         match result {
             Ok(names) => names,
@@ -150,6 +152,17 @@ impl Fetcher {
             }
         }
         Ok(found)
+    }
+
+    /// Whether Spotify is set up and not rate limiting this app.
+    fn spotify_ready(&self) -> bool {
+        self.spotify.as_ref().is_some_and(|c| c.blocked_until().is_none())
+    }
+
+    /// Unix time until which Spotify has asked this app to stop sending
+    /// requests, if it has.
+    pub fn spotify_blocked_until(&self) -> Option<u64> {
+        self.spotify.as_ref().and_then(|c| c.blocked_until())
     }
 
     /// Look in this iTunes Store country first, then the US store.
@@ -290,7 +303,7 @@ impl Fetcher {
         };
         let outcome = self.lookup_itunes_id(album_id, q, refresh);
         if let Outcome::Found { album, .. } = &outcome {
-            let _ = self.cache.save_lookup(&key, Some(&album.key), &alias(q), self.spotify.is_some());
+            let _ = self.cache.save_lookup(&key, Some(&album.key), &alias(q), self.spotify_ready());
         }
         outcome
     }
@@ -309,7 +322,7 @@ impl Fetcher {
             if let Some(album) = self.cached_bytes(&bytes, q) {
                 return Outcome::Found { album: Box::new(album), cached: true };
             }
-            if self.cache.lookup(&sum).is_some_and(|r| r.is_fresh_miss(self.spotify.is_some())) {
+            if self.cache.lookup(&sum).is_some_and(|r| r.is_fresh_miss(self.spotify_ready())) {
                 return not_found("no match on a recent run (use --refresh-lookup to search again)");
             }
         }
@@ -402,7 +415,7 @@ impl Fetcher {
 
         // Spotify last: its names match the player's even when they are
         // translated, and its cover must match the recorded artwork.
-        if self.spotify.is_some() {
+        if self.spotify_ready() {
             match self.spotify_lookup(q, Some(&reference)) {
                 Ok(Some(album)) => return self.save(album, &sum, q),
                 Ok(None) => {}
@@ -415,7 +428,7 @@ impl Fetcher {
         }
         if errors.is_empty() {
             // Only remember a miss when every source answered; network errors should retry.
-            let _ = self.cache.save_lookup(&sum, None, &format!("{artist} - {name}"), self.spotify.is_some());
+            let _ = self.cache.save_lookup(&sum, None, &format!("{artist} - {name}"), self.spotify_ready());
             not_found("no matching album found")
         } else {
             not_found(format!("no matching album found ({})", errors.join("; ")))
@@ -568,7 +581,7 @@ impl Fetcher {
         if let Err(e) = self.cache.save_album(&mut album) {
             err!("warning: {e}");
         }
-        if let Err(e) = self.cache.save_lookup(lookup_key, Some(&album.key), &alias(q), self.spotify.is_some()) {
+        if let Err(e) = self.cache.save_lookup(lookup_key, Some(&album.key), &alias(q), self.spotify_ready()) {
             err!("warning: {e}");
         }
         Outcome::Found { album: Box::new(album), cached: false }
@@ -583,7 +596,7 @@ impl Fetcher {
             return not_found("no artwork recorded, and no album and title to match by name");
         }
         let key = format!("name-{}", checksum(format!("{}|{}", alias(q), normalize(q.title)).as_bytes()));
-        let spotify = self.spotify.is_some();
+        let spotify = self.spotify_ready();
         if !refresh && self.cache.lookup(&key).is_some_and(|r| r.is_fresh_miss(spotify)) {
             return not_found("no match by name on a recent run (use --refresh-lookup to search again)");
         }

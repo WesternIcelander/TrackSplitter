@@ -231,6 +231,15 @@ Spotify covers are at most 640×640, so a larger matching cover is looked for on
 iTunes (by name) and Deezer (by ISRC). Spotify doesn't provide genres or
 labels to apps like this one, and gives an ISRC only for the matched track.
 
+Spotify limits how many requests an app can make in a rolling 30-second
+window, and the limit is low for apps in its free development mode.
+TrackSplitter waits at least 250 ms between Spotify requests and honours
+short waits Spotify asks for. If Spotify asks for a longer pause, which can
+be many hours after a large run such as repairing a whole library with an
+empty cache, Spotify is skipped until then, in that run and later ones, and
+the summary says when it's available again. Everything else still runs, and
+what couldn't be found without Spotify is searched again on the next run.
+
 ### ISRCs
 
 Apple's search API has no ISRCs, and Spotify gives only the matched track's. So
@@ -263,6 +272,7 @@ artwork/<source>-<id>.jpg   full-size cover
 lookups/<checksum>.json     which album a recorded artwork image belongs to
 scaled/<checksum>-<max>.jpg covers scaled down for embedding
 artists.json                artist names checked on Spotify
+spotify-rate-limit.json     until when Spotify has asked TrackSplitter to stop
 ```
 
 Once an album is cached, any other track from it, in any recording, is tagged

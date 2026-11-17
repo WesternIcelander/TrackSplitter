@@ -394,6 +394,7 @@ pub fn run(args: RepairArgs) -> Result<(), String> {
         report.attend(num, &label, attention);
     }
 
+    crate::spotify_notice(fetcher.as_ref(), &mut report);
     report.print_as(
         "file(s)",
         if common.dry_run { "would be changed" } else { "repaired" },

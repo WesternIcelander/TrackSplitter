@@ -128,14 +128,57 @@ pub struct Client {
     agent: ureq::Agent,
     creds: Credentials,
     token: Option<(String, Instant)>,
+    /// Where a long rate limit is remembered between runs.
+    limit_file: PathBuf,
+    /// Unix time until which Spotify has asked this app to stop.
+    blocked_until: Option<u64>,
+    last_request: Option<Instant>,
 }
 
-/// Longest wait honoured when Spotify asks the client to slow down.
+/// Longest wait honoured when Spotify asks the client to slow down. A longer
+/// one stops Spotify lookups until it's over, in this run and later ones.
 const MAX_RETRY_AFTER: u64 = 30;
+/// Least time between requests, to stay well under Spotify's rate limit.
+const MIN_INTERVAL: Duration = Duration::from_millis(250);
+/// Remembers a long rate limit in the cache directory.
+pub const LIMIT_FILE: &str = "spotify-rate-limit.json";
+
+#[derive(Serialize, Deserialize)]
+struct Limit {
+    until: u64,
+}
+
+fn unix_now() -> u64 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map_or(0, |d| d.as_secs())
+}
 
 impl Client {
-    pub fn new(agent: ureq::Agent, creds: Credentials) -> Self {
-        Client { agent, creds, token: None }
+    pub fn new(agent: ureq::Agent, creds: Credentials, cache_dir: &Path) -> Self {
+        let limit_file = cache_dir.join(LIMIT_FILE);
+        let blocked_until = std::fs::read(&limit_file)
+            .ok()
+            .and_then(|b| serde_json::from_slice::<Limit>(&b).ok())
+            .map(|l| l.until)
+            .filter(|&t| t > unix_now());
+        Client { agent, creds, token: None, limit_file, blocked_until, last_request: None }
+    }
+
+    /// Unix time until which Spotify has asked this app to stop sending
+    /// requests, if that's still in the future.
+    pub fn blocked_until(&self) -> Option<u64> {
+        self.blocked_until.filter(|&t| t > unix_now())
+    }
+
+    fn block(&mut self, secs: u64) {
+        let until = unix_now() + secs;
+        self.blocked_until = Some(until);
+        if let Ok(bytes) = serde_json::to_vec(&Limit { until }) {
+            if let Err(e) = crate::cache::write_atomic(&self.limit_file, &bytes) {
+                err!("warning: {e}");
+            }
+        }
     }
 
     fn token(&mut self) -> Result<String, String> {
@@ -176,6 +219,13 @@ impl Client {
     /// expired token (401).
     fn get(&mut self, url: &str, query: &[(&str, &str)], lang: Option<&str>) -> Result<Value, String> {
         for attempt in 0..2 {
+            if let Some(until) = self.blocked_until() {
+                return Err(format!("rate limited for another {}", wait_text(until - unix_now())));
+            }
+            if let Some(wait) = self.last_request.map(|t| MIN_INTERVAL.saturating_sub(t.elapsed())) {
+                std::thread::sleep(wait);
+            }
+            self.last_request = Some(Instant::now());
             let token = self.token()?;
             let mut req = self
                 .agent
@@ -202,7 +252,8 @@ impl Client {
                         .and_then(|v| v.trim().parse::<u64>().ok())
                         .unwrap_or(5);
                     if wait > MAX_RETRY_AFTER {
-                        return Err(format!("rate limited for {wait}s"));
+                        self.block(wait);
+                        return Err(format!("rate limited for {}", wait_text(wait)));
                     }
                     std::thread::sleep(Duration::from_secs(wait));
                 }
@@ -298,6 +349,15 @@ fn track(t: &Value) -> Option<TrackInfo> {
         isrc: None,
         duration_ms: t["duration_ms"].as_u64(),
     })
+}
+
+/// "12 h 13 min", "45 s"
+pub fn wait_text(secs: u64) -> String {
+    match secs {
+        0..60 => format!("{secs} s"),
+        60..3600 => format!("{} min", secs.div_ceil(60)),
+        _ => format!("{} h {} min", secs / 3600, secs % 3600 / 60),
+    }
 }
 
 fn items(v: &Value) -> impl Iterator<Item = &Value> {

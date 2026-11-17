@@ -116,8 +116,18 @@ impl Fetcher {
     /// ("Earth, Wind & Fire"). From the left, the longest run of pieces that
     /// is a known artist is taken, then the rest is split the same way. None
     /// unless every piece is confirmed and there are at least two artists.
+    ///
+    /// Names are checked on MusicBrainz alone first. Spotify is only asked
+    /// when that can't split the list, since a list as a whole is never on
+    /// MusicBrainz and would otherwise always cost Spotify requests.
     pub fn split_artist_list(&mut self, s: &str) -> Option<Vec<String>> {
-        let result = split_known_artists(s, |name| self.artist_exists(name));
+        let first = split_known_artists(s, |name| self.artist_exists(name, false));
+        let result = match first {
+            Ok(Some(names)) => return Some(names),
+            Ok(None) if !self.spotify_ready() => return None,
+            Err(e) if !self.spotify_ready() => Err(e),
+            _ => split_known_artists(s, |name| self.artist_exists(name, true)),
+        };
         match result {
             Ok(names) => names,
             Err(e) => {
@@ -128,10 +138,11 @@ impl Fetcher {
     }
 
     /// Whether there's an artist with exactly this name: on MusicBrainz (by
-    /// name or alias), or failing that on Spotify, if it's set up and not
-    /// rate limiting, in any of the languages names are compared in. Results
+    /// name or alias), or failing that on Spotify, if `allow_spotify` and it's
+    /// set up and not rate limiting, in any of the languages names are
+    /// compared in. Results
     /// are cached, along with every other artist the searches turn up.
-    fn artist_exists(&mut self, name: &str) -> Result<bool, String> {
+    fn artist_exists(&mut self, name: &str, allow_spotify: bool) -> Result<bool, String> {
         let key = normalize(name);
         if key.is_empty() {
             return Ok(false);
@@ -143,7 +154,7 @@ impl Fetcher {
         if cached.is_some_and(|r| r.found) {
             return Ok(true);
         }
-        let spotify = self.spotify_ready();
+        let spotify = allow_spotify && self.spotify_ready();
         // A recent miss stands unless Spotify can be asked now and wasn't then.
         if cached.is_some_and(|r| r.spotify || !spotify) {
             return Ok(false);
@@ -1576,6 +1587,35 @@ mod tests {
         assert_eq!(f.split_artist_list("Pure 100%, Cenji, juu").unwrap(), ["Pure 100%", "Cenji", "juu"]);
         assert_eq!(f.split_artist_list("Earth, Wind & Fire"), None);
         std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    /// Set TRACKSPLITTER_TEST_CACHE to a directory holding a copy of the
+    /// Spotify credentials file; the cache and request log are written there.
+    #[test]
+    #[ignore = "uses the network and Spotify"]
+    fn live_spotify_artist_checks() {
+        let Ok(dir) = std::env::var("TRACKSPLITTER_TEST_CACHE") else { return };
+        let dir = std::path::PathBuf::from(dir);
+        let Ok(spotify::Status::Ready(creds)) = spotify::load_or_create(&dir) else { panic!("no credentials") };
+        let log = dir.join(spotify::REQUEST_LOG);
+        let spotify_requests = || std::fs::read_to_string(&log).map_or(0, |t| t.lines().count());
+        let mut f = Fetcher::new(Cache::new(dir.clone()), true, Some(creds));
+
+        // MusicBrainz knows both: no Spotify requests.
+        let before = spotify_requests();
+        assert_eq!(f.split_artist_list("Neko Hacker, Rika").unwrap(), ["Neko Hacker", "Rika"]);
+        assert_eq!(spotify_requests(), before, "MusicBrainz alone should have split it");
+
+        // A name MusicBrainz doesn't have goes to Spotify.
+        let before = spotify_requests();
+        let found = f.artist_exists("Pure 100%, Cenji, juu", true).unwrap();
+        eprintln!("whole list on Spotify: {found}; requests: {}", spotify_requests() - before);
+        assert!(spotify_requests() > before, "Spotify should have been asked");
+        let names = Cache::new(dir.clone()).artist_names();
+        let rec = names[&normalize("Pure 100%, Cenji, juu")];
+        assert!(rec.spotify, "the miss should be marked as checked on Spotify");
+        eprintln!("artists.json now has {} names", names.len());
+        assert!(f.spotify_blocked_until().is_none(), "Spotify is rate limiting again");
     }
 
     #[test]

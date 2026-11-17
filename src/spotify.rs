@@ -162,6 +162,8 @@ const LOG_KEEP_SECS: u64 = 48 * 3600;
 /// What happened to one request, for the request log.
 #[derive(Default)]
 struct Logged {
+    /// When the request was sent, in Unix milliseconds.
+    sent: u64,
     status: Option<u16>,
     retry_after: Option<u64>,
     reason: Option<String>,
@@ -328,7 +330,7 @@ impl Client {
     /// Append a request to the request log. Failures are ignored: the log is
     /// only for diagnosis.
     fn log_request(&self, endpoint: &str, r: &Logged) {
-        let ms = unix_ms();
+        let ms = if r.sent > 0 { r.sent } else { unix_ms() };
         let mut entry = serde_json::json!({
             "time": crate::utc_timestamp(ms),
             "ms": ms,
@@ -364,6 +366,7 @@ impl Client {
             self.creds.client_id.trim(),
             self.creds.client_secret.trim()
         ));
+        let sent = unix_ms();
         let resp = self
             .agent
             .post("https://accounts.spotify.com/api/token")
@@ -375,12 +378,12 @@ impl Client {
         let mut resp = match resp {
             Ok(r) => r,
             Err(e) => {
-                self.log_request("token", &Logged { error: Some(e.to_string()), ..Logged::default() });
+                self.log_request("token", &Logged { sent, error: Some(e.to_string()), ..Logged::default() });
                 return Err(format!("Spotify login failed: {e}"));
             }
         };
         let status = resp.status().as_u16();
-        self.log_request("token", &Logged { status: Some(status), ..Logged::default() });
+        self.log_request("token", &Logged { sent, status: Some(status), ..Logged::default() });
         let v: Value = resp.body_mut().read_json().map_err(|e| format!("Spotify login failed: {e}"))?;
         let Some(token) = v["access_token"].as_str() else {
             let why = v["error_description"].as_str().or(v["error"].as_str()).unwrap_or("no token");
@@ -423,16 +426,17 @@ impl Client {
             for (k, v) in query {
                 req = req.query(*k, *v);
             }
+            let sent = unix_ms();
             let mut resp = match req.call() {
                 Ok(r) => r,
                 Err(e) => {
-                    self.log_request(&endpoint, &Logged { error: Some(e.to_string()), ..Logged::default() });
+                    self.log_request(&endpoint, &Logged { sent, error: Some(e.to_string()), ..Logged::default() });
                     return Err(e.to_string());
                 }
             };
             let status = resp.status().as_u16();
             if status == 200 {
-                self.log_request(&endpoint, &Logged { status: Some(status), ..Logged::default() });
+                self.log_request(&endpoint, &Logged { sent, status: Some(status), ..Logged::default() });
                 return resp.body_mut().read_json::<Value>().map_err(|e| e.to_string());
             }
             let retry_after = resp
@@ -450,7 +454,7 @@ impl Client {
                 .filter(|r| !r.is_empty());
             self.log_request(
                 &endpoint,
-                &Logged { status: Some(status), retry_after, reason: reason.clone(), ..Logged::default() },
+                &Logged { sent, status: Some(status), retry_after, reason: reason.clone(), ..Logged::default() },
             );
             match status {
                 401 if attempt == 0 => self.token = None,

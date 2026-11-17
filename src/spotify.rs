@@ -133,13 +133,16 @@ pub struct Client {
     /// Unix time until which Spotify has asked this app to stop.
     blocked_until: Option<u64>,
     last_request: Option<Instant>,
+    /// Least time between requests.
+    interval: Duration,
 }
 
 /// Longest wait honoured when Spotify asks the client to slow down. A longer
 /// one stops Spotify lookups until it's over, in this run and later ones.
 const MAX_RETRY_AFTER: u64 = 30;
-/// Least time between requests, to stay well under Spotify's rate limit.
-const MIN_INTERVAL: Duration = Duration::from_millis(250);
+/// Default least time between requests, in milliseconds, to stay well
+/// under Spotify's rate limit.
+pub const DEFAULT_INTERVAL_MS: u64 = 1000;
 /// Remembers a long rate limit in the cache directory.
 pub const LIMIT_FILE: &str = "spotify-rate-limit.json";
 
@@ -162,7 +165,19 @@ impl Client {
             .and_then(|b| serde_json::from_slice::<Limit>(&b).ok())
             .map(|l| l.until)
             .filter(|&t| t > unix_now());
-        Client { agent, creds, token: None, limit_file, blocked_until, last_request: None }
+        Client {
+            agent,
+            creds,
+            token: None,
+            limit_file,
+            blocked_until,
+            last_request: None,
+            interval: Duration::from_millis(DEFAULT_INTERVAL_MS),
+        }
+    }
+
+    pub fn set_interval(&mut self, interval: Duration) {
+        self.interval = interval;
     }
 
     /// Unix time until which Spotify has asked this app to stop sending
@@ -222,7 +237,7 @@ impl Client {
             if let Some(until) = self.blocked_until() {
                 return Err(format!("rate limited for another {}", wait_text(until - unix_now())));
             }
-            if let Some(wait) = self.last_request.map(|t| MIN_INTERVAL.saturating_sub(t.elapsed())) {
+            if let Some(wait) = self.last_request.map(|t| self.interval.saturating_sub(t.elapsed())) {
                 std::thread::sleep(wait);
             }
             self.last_request = Some(Instant::now());

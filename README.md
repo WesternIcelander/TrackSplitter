@@ -36,6 +36,7 @@ paths in the JSON are read relative to the JSON file.
 | `--artwork-max-size <PX>` | Scale embedded artwork so its longest side is at most this (default `1400`, `0` = no limit) |
 | `--no-lookup` | Don't look up album metadata and full-size artwork online (see below) |
 | `--refresh-lookup` | Ignore cached lookup results and search online again |
+| `--spotify-interval <MS>` | Least time between Spotify requests (default `1000`) |
 | `--cache-dir <DIR>` | Use a different cache directory (see [Cache](#cache)) |
 | `-v, --verbose` | Show each album candidate that was checked |
 | `-y, --overwrite` | Overwrite existing files (by default they are skipped) |
@@ -233,8 +234,10 @@ labels to apps like this one, and gives an ISRC only for the matched track.
 
 Spotify limits how many requests an app can make in a rolling 30-second
 window, and the limit is low for apps in its free development mode.
-TrackSplitter waits at least 250 ms between Spotify requests and honours
-short waits Spotify asks for. If Spotify asks for a longer pause, which can
+TrackSplitter waits at least 1 second between Spotify requests
+(`--spotify-interval <MS>` changes this) and honours short waits Spotify asks
+for. At that pace a whole library of a few thousand tracks needs an hour or
+two of Spotify lookups, which suits an overnight run. If Spotify asks for a longer pause, which can
 be many hours after a large run such as repairing a whole library with an
 empty cache, Spotify is skipped until then, in that run and later ones, and
 the summary says when it's available again. Everything else still runs, and

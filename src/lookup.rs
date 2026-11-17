@@ -165,6 +165,13 @@ impl Fetcher {
         self.spotify.as_ref().and_then(|c| c.blocked_until())
     }
 
+    /// Least time between Spotify requests.
+    pub fn set_spotify_interval(&mut self, interval: Duration) {
+        if let Some(c) = self.spotify.as_mut() {
+            c.set_interval(interval);
+        }
+    }
+
     /// Look in this iTunes Store country first, then the US store.
     pub fn set_itunes_country(&mut self, country: &str) {
         let c = country.trim().to_lowercase();

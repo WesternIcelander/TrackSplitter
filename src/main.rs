@@ -178,6 +178,12 @@ struct Common {
     #[arg(long, value_name = "CC", value_parser = parse_country)]
     itunes_country: Option<String>,
 
+    /// Least time between Spotify requests, in milliseconds. Spotify blocks
+    /// apps that send too many requests, sometimes for many hours, and doesn't
+    /// publish its limit; the default is a cautious pace for large runs.
+    #[arg(long, value_name = "MS", default_value_t = spotify::DEFAULT_INTERVAL_MS)]
+    spotify_interval: u64,
+
     /// Where TrackSplitter keeps its cache and Spotify credentials file
     /// [default: $TRACKSPLITTER_DIR if set, else ~/.cache/tracksplitter, or
     /// %USERPROFILE%\.cache\tracksplitter on Windows]
@@ -549,6 +555,7 @@ fn make_fetcher(common: &Common, report: &mut Report) -> Option<Fetcher> {
     if let Some(c) = &common.itunes_country {
         fetcher.set_itunes_country(c);
     }
+    fetcher.set_spotify_interval(std::time::Duration::from_millis(common.spotify_interval));
     Some(fetcher)
 }
 

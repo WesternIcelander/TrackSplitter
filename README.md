@@ -37,6 +37,7 @@ paths in the JSON are read relative to the JSON file.
 | `--no-lookup` | Don't look up album metadata and full-size artwork online (see below) |
 | `--refresh-lookup` | Ignore cached lookup results and search online again |
 | `--spotify-interval <MS>` | Least time between Spotify requests (default `1000`) |
+| `--user-agent <TEXT>` | User-Agent sent to the lookup services; MusicBrainz asks for a contact, as in `MyTool/1.0 ( contact-url-or-email )` (default from `$TRACKSPLITTER_USER_AGENT`, else `TrackSplitter/<version> (album lookup)`) |
 | `--cache-dir <DIR>` | Use a different cache directory (see [Cache](#cache)) |
 | `-v, --verbose` | Show each album candidate that was checked |
 | `-y, --overwrite` | Overwrite existing files (by default they are skipped) |

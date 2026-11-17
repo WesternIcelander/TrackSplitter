@@ -6,7 +6,7 @@ edition = "2021"
 
 [dependencies]
 base64 = "0.23.1"
-clap = { version = "4", features = ["derive"] }
+clap = { version = "4", features = ["derive", "env"] }
 image = { version = "0.25.10", default-features = false, features = ["png", "jpeg"] }
 lofty = "0.25.5"
 mp4ameta = "0.13.0"

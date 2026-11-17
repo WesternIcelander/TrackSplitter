@@ -84,10 +84,18 @@ pub struct Fetcher {
     artist_names: Option<BTreeMap<String, ArtistRecord>>,
 }
 
+/// The User-Agent sent with every request unless `--user-agent` or
+/// `$TRACKSPLITTER_USER_AGENT` gives another.
+pub const DEFAULT_USER_AGENT: &str = concat!("TrackSplitter/", env!("CARGO_PKG_VERSION"), " (album lookup)");
+
 impl Fetcher {
     pub fn new(cache: Cache, verbose: bool, spotify: Option<Credentials>) -> Self {
+        Self::with_user_agent(cache, verbose, spotify, DEFAULT_USER_AGENT)
+    }
+
+    pub fn with_user_agent(cache: Cache, verbose: bool, spotify: Option<Credentials>, user_agent: &str) -> Self {
         let config = ureq::Agent::config_builder()
-            .user_agent(concat!("TrackSplitter/", env!("CARGO_PKG_VERSION"), " (album lookup)"))
+            .user_agent(user_agent)
             .timeout_global(Some(Duration::from_secs(30)))
             .build();
         let agent: ureq::Agent = config.into();

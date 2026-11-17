@@ -184,6 +184,18 @@ struct Common {
     #[arg(long, value_name = "MS", default_value_t = spotify::DEFAULT_INTERVAL_MS)]
     spotify_interval: u64,
 
+    /// User-Agent sent to the lookup services. MusicBrainz asks that it name
+    /// the application and a way to contact whoever runs it, such as
+    /// "MyTool/1.0 ( contact-url-or-email )".
+    #[arg(
+        long,
+        value_name = "TEXT",
+        env = "TRACKSPLITTER_USER_AGENT",
+        default_value = lookup::DEFAULT_USER_AGENT,
+        value_parser = parse_user_agent
+    )]
+    user_agent: String,
+
     /// Where TrackSplitter keeps its cache and Spotify credentials file
     /// [default: $TRACKSPLITTER_DIR if set, else ~/.cache/tracksplitter, or
     /// %USERPROFILE%\.cache\tracksplitter on Windows]
@@ -552,12 +564,21 @@ fn make_fetcher(common: &Common, report: &mut Report) -> Option<Fetcher> {
             None
         }
     };
-    let mut fetcher = Fetcher::new(Cache::new(dir), common.verbose, creds);
+    let mut fetcher = Fetcher::with_user_agent(Cache::new(dir), common.verbose, creds, &common.user_agent);
     if let Some(c) = &common.itunes_country {
         fetcher.set_itunes_country(c);
     }
     fetcher.set_spotify_interval(std::time::Duration::from_millis(common.spotify_interval));
     Some(fetcher)
+}
+
+fn parse_user_agent(s: &str) -> Result<String, String> {
+    let s = s.trim();
+    if s.is_empty() || s.chars().any(char::is_control) {
+        Err("must be non-empty text on one line".into())
+    } else {
+        Ok(s.to_string())
+    }
 }
 
 fn parse_country(s: &str) -> Result<String, String> {

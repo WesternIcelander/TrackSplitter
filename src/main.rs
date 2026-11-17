@@ -822,12 +822,13 @@ fn build_tags(entry: &Entry, album: Option<&AlbumInfo>, track: Option<&TrackInfo
         }
     };
     add("title", Some(&entry.title));
-    add("artist", Some(&entry.artist));
+    add("artist", Some(&cache::space_commas(&entry.artist)));
     add("album", Some(&entry.album));
     let album_artist = Some(entry.album_artist.as_str())
         .filter(|s| !s.trim().is_empty())
-        .or(album.map(|a| a.artist.as_str()));
-    add("album_artist", album_artist);
+        .or(album.map(|a| a.artist.as_str()))
+        .map(cache::space_commas);
+    add("album_artist", album_artist.as_deref());
 
     let Some(a) = album else { return tags };
     if let Some(t) = track {

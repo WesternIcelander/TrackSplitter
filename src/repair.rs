@@ -16,7 +16,7 @@
 //! IDs, purchase info, ...) are kept as they were.
 
 use crate::artwork::Scaler;
-use crate::cache::{checksum, AlbumInfo, Cache};
+use crate::cache::{self, checksum, AlbumInfo, Cache};
 use crate::lookup::{self, Fetcher, Outcome, Query};
 use crate::silence;
 use crate::{build_tags, make_fetcher, Common, Entry, Matched, Report};
@@ -80,6 +80,7 @@ const PURCHASE_TAGS: [&str; 2] = ["apID", "ownr"];
 /// Text tags repair can fill in, by the key `build_tags` uses.
 fn item_key(key: &str) -> Option<ItemKey> {
     Some(match key {
+        "artist" => ItemKey::TrackArtist,
         "album_artist" => ItemKey::AlbumArtist,
         "isrc" => ItemKey::Isrc,
         "date" => ItemKey::RecordingDate,
@@ -548,9 +549,21 @@ fn outcome_to_result(o: Outcome) -> Result<Rc<AlbumInfo>, String> {
 }
 
 /// Decide what to change. Title, artist and album are the file's own and are
-/// never changed. Album artist is only ever filled in.
+/// never changed, except that artist lists get the space missing after their
+/// commas ("A,B" becomes "A, B"). Album artist is only ever filled in, or
+/// spaced the same way.
 fn plan(info: &FileInfo, desired: &[(&'static str, String)], overwrite: bool) -> Vec<Change> {
     let mut changes = Vec::new();
+    let spaced = cache::space_commas(&info.artist);
+    if spaced != info.artist {
+        changes.push(Change::Text("artist", spaced));
+    }
+    if let Some(aa) = info.text.get("album_artist") {
+        let spaced = cache::space_commas(aa);
+        if spaced != *aa {
+            changes.push(Change::Text("album_artist", spaced));
+        }
+    }
     let merge = |cur: (Option<u32>, Option<u32>), new: (Option<u32>, Option<u32>)| {
         if overwrite {
             (new.0.or(cur.0), new.1.or(cur.1))
@@ -863,6 +876,22 @@ mod tests {
         let i = info(&[("genre", "Mine"), ("album_artist", "Me"), ("date", "2017-02-21")], (Some(5), None));
         let c = plan(&i, &desired(), true);
         assert_eq!(c, vec![Change::Track(Some(22), Some(62)), Change::Text("genre", "Soundtrack".into())]);
+    }
+
+    #[test]
+    fn spaces_sidify_artist_lists() {
+        let mut i = info(&[("album_artist", "Pure 100%,Dorothy")], (None, None));
+        i.artist = "Pure 100%,Dorothy".into();
+        assert_eq!(
+            plan(&i, &[], false),
+            vec![
+                Change::Text("artist", "Pure 100%, Dorothy".into()),
+                Change::Text("album_artist", "Pure 100%, Dorothy".into()),
+            ]
+        );
+        i.artist = "Earth, Wind & Fire".into();
+        i.text.clear();
+        assert!(plan(&i, &[], false).is_empty(), "already spaced");
     }
 
     #[test]

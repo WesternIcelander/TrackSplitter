@@ -59,7 +59,8 @@ tracksplitter repair <files or folders...> --in-place
   `--in-place` edits the files themselves. One of the two is required.
 - Only missing values are added. `--overwrite-tags` also replaces values the
   files already have (except album artist), and replaces the cover if the new
-  one is larger. Title, artist and album are never changed.
+  one is larger. Title, artist and album are never changed, except for the
+  artist spacing described under [Tags](#tags).
 - `-n` shows what would change without writing anything.
 - `--no-lookup` uses only what's already in the cache, without going online.
 - Each file's audio is decoded with ffmpeg to check it isn't damaged or
@@ -121,6 +122,10 @@ If the process is stopped from outside, the usual codes apply, for example
 ## Tags
 
 Every file gets title, artist, album and album artist from the JSON file.
+Artist lists written without a space after the comma, such as
+`Neko Hacker,Rika` from Sidify Music Converter, get the space added:
+`Neko Hacker, Rika`. Commas between digits, as in `10,000 Maniacs`, are left
+alone.
 
 TrackSplitter also identifies each album online and adds what it finds:
 

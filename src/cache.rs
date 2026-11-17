@@ -257,6 +257,27 @@ pub fn normalize(s: &str) -> String {
         .join(" ")
 }
 
+/// Add the space missing after commas in artist lists such as
+/// "Neko Hacker,Rika" (written by Sidify Music Converter, from Spotify's artist
+/// list): "Neko Hacker, Rika". Commas between digits ("10,000 Maniacs") are
+/// left alone.
+pub fn space_commas(s: &str) -> String {
+    let chars: Vec<char> = s.chars().collect();
+    let mut out = String::with_capacity(s.len() + 4);
+    for (i, &c) in chars.iter().enumerate() {
+        out.push(c);
+        if c != ',' {
+            continue;
+        }
+        let (prev, next) = (i.checked_sub(1).map(|j| chars[j]), chars.get(i + 1).copied());
+        let digits = prev.is_some_and(|p| p.is_ascii_digit()) && next.is_some_and(|n| n.is_ascii_digit());
+        if next.is_some_and(|n| !n.is_whitespace()) && !digits {
+            out.push(' ');
+        }
+    }
+    out
+}
+
 /// `normalize` for track titles, also treating abbreviations as the words
 /// they stand for: "Song, Pt. 2" and "Song (Part 2)" compare equal.
 pub fn normalize_title(s: &str) -> String {
@@ -357,6 +378,17 @@ mod tests {
         assert_eq!(a.find_track("Possum Springs", None).unwrap().number, 2);
         assert_eq!(a.find_track("Intro", None).unwrap().number, 3);
         assert!(a.find_track("Unknown", None).is_none());
+    }
+
+    #[test]
+    fn spaces_artist_lists() {
+        assert_eq!(space_commas("Neko Hacker,Rika"), "Neko Hacker, Rika");
+        assert_eq!(space_commas("Pure 100%,Cenji,juu"), "Pure 100%, Cenji, juu");
+        assert_eq!(space_commas("Earth, Wind & Fire"), "Earth, Wind & Fire");
+        assert_eq!(space_commas("10,000 Maniacs"), "10,000 Maniacs");
+        assert_eq!(space_commas("Amidst, Jaime Deraz,Someone"), "Amidst, Jaime Deraz, Someone");
+        assert_eq!(space_commas("Trailing,"), "Trailing,");
+        assert_eq!(space_commas("しゃろう,初音ミク"), "しゃろう, 初音ミク");
     }
 
     #[test]

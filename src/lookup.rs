@@ -661,7 +661,7 @@ impl Fetcher {
             for query in &queries {
                 let hits = client.search(query, lang.as_deref())?;
                 for hit in hits {
-                    if normalize_title(&hit.name) != normalize_title(title) {
+                    if !titles_match(&hit.name, title) {
                         continue;
                     }
                     if !checked.insert(hit.album_id.clone()) {
@@ -704,8 +704,7 @@ impl Fetcher {
                     album.fetched_at = now();
                     album.discs = discs_from_tracks(&album.tracks);
                     if let Some(isrc) = &hit.isrc {
-                        let want = normalize_title(title);
-                        if let Some(t) = album.tracks.iter_mut().find(|t| normalize_title(&t.title) == want) {
+                        if let Some(t) = album.tracks.iter_mut().find(|t| titles_match(&t.title, title)) {
                             t.isrc = Some(isrc.clone());
                         }
                     }

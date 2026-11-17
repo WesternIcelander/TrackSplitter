@@ -241,6 +241,22 @@ fn main() -> ExitCode {
     }
 }
 
+/// The names for a track's ARTISTS tag (see `cache::track_artists`). A list
+/// joined with ", " is split by checking the names on Spotify, when online and
+/// the album's source didn't list the track's artists.
+pub(crate) fn artists_for(
+    fetcher: Option<&mut Fetcher>,
+    artist: &str,
+    track: Option<&TrackInfo>,
+    online: bool,
+) -> Vec<String> {
+    let names = cache::track_artists(artist, track);
+    if !names.is_empty() || !online || track.is_some_and(|t| !t.artists.is_empty()) {
+        return names;
+    }
+    fetcher.and_then(|f| f.split_artist_list(artist)).unwrap_or_default()
+}
+
 /// "the audio drops out at 1:33.22 (69 ms)", for the summary.
 pub(crate) fn dropout_message(gaps: &[silence::Gap]) -> String {
     format!(
@@ -297,7 +313,7 @@ fn run(cli: SplitArgs) -> Result<(), String> {
         }
         None => Vec::new(),
     };
-    let cache = fetcher;
+    let mut cache = fetcher;
 
     let mut scaler = Scaler::new(
         &cache_dir.unwrap_or_else(|| std::env::temp_dir().join("tracksplitter")),
@@ -368,7 +384,11 @@ fn run(cli: SplitArgs) -> Result<(), String> {
         };
 
         let tags = if cli.format.supports_tags() { build_tags(entry, album, track) } else { Vec::new() };
-        let artists = if cli.format.supports_tags() { cache::track_artists(&entry.artist, track) } else { Vec::new() };
+        let artists = if cli.format.supports_tags() {
+            artists_for(cache.as_mut(), &entry.artist, track, !cli.common.dry_run)
+        } else {
+            Vec::new()
+        };
         // ffmpeg drops ISRC, label and barcode from .m4a; they're added afterwards.
         let (tags, freeform) = match cli.format {
             Format::M4a => m4a::split_tags(tags),

@@ -212,6 +212,19 @@ impl Client {
         Err("request failed after retrying".into())
     }
 
+    /// Whether Spotify has an artist with exactly this name (ignoring case and
+    /// punctuation), with names given in `lang`.
+    pub fn artist_exists(&mut self, name: &str, lang: Option<&str>) -> Result<bool, String> {
+        let v = self.get(
+            "https://api.spotify.com/v1/search",
+            &[("q", name), ("type", "artist"), ("limit", "10")],
+            lang,
+        )?;
+        let want = crate::cache::normalize(name);
+        let found = items(&v["artists"]["items"]).any(|a| crate::cache::normalize(&s(&a["name"])) == want);
+        Ok(found)
+    }
+
     pub fn search(&mut self, query: &str, lang: Option<&str>) -> Result<Vec<Hit>, String> {
         let v = self.get(
             "https://api.spotify.com/v1/search",

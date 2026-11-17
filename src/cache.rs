@@ -158,6 +158,20 @@ pub struct Cache {
     dir: PathBuf,
 }
 
+/// Whether Spotify has an artist with this exact name, by normalized name.
+/// Kept in `artists.json`; names not found are checked again after 30 days.
+#[derive(Debug, Clone, Copy, Serialize, Deserialize)]
+pub struct ArtistRecord {
+    pub found: bool,
+    pub checked_at: u64,
+}
+
+impl ArtistRecord {
+    pub fn is_fresh(&self) -> bool {
+        self.found || now().saturating_sub(self.checked_at) < MISS_TTL_SECS
+    }
+}
+
 impl Cache {
     pub fn new(dir: PathBuf) -> Self {
         Cache { dir }
@@ -167,6 +181,14 @@ impl Cache {
     /// (macOS/Linux) or `%USERPROFILE%\.cache\tracksplitter` (Windows).
     pub fn default_dir() -> Option<PathBuf> {
         dir_from_env(|k| std::env::var_os(k))
+    }
+
+    pub fn artist_names(&self) -> std::collections::BTreeMap<String, ArtistRecord> {
+        read_json(&self.dir.join("artists.json")).unwrap_or_default()
+    }
+
+    pub fn save_artist_names(&self, names: &std::collections::BTreeMap<String, ArtistRecord>) -> Result<(), String> {
+        write_json(&self.dir.join("artists.json"), names)
     }
 
     pub fn dir(&self) -> &Path {

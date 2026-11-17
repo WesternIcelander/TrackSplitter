@@ -250,7 +250,7 @@ pub fn run(args: RepairArgs) -> Result<(), String> {
             album_artist: info.album_artist.clone(),
             artwork: None,
         };
-        let artists = cache::track_artists(&info.artist, track);
+        let artists = crate::artists_for(fetcher.as_mut(), &info.artist, track, !offline);
         let changes = plan(&info, &build_tags(&entry, album, track), &artists, args.overwrite_tags);
 
         // Cover: add one if the file has none; with --overwrite-tags, replace

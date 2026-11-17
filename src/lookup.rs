@@ -7,7 +7,7 @@
 //! next track from the same album, in any recording, needs no network access.
 
 use crate::cache::{
-    checksum, normalize, normalize_title, now, strip_brackets, AlbumInfo, MISS_TTL_SECS, ArtworkInfo, Cache, DiscInfo, TrackInfo,
+    checksum, normalize, normalize_title, now, strip_brackets, AlbumInfo, ArtistRecord, MISS_TTL_SECS, ArtworkInfo, Cache, DiscInfo, TrackInfo,
 };
 use crate::spotify::{self, Credentials, Hit};
 use image::{imageops::FilterType, DynamicImage, ImageFormat};
@@ -80,6 +80,8 @@ pub struct Fetcher {
     itunes_countries: Vec<String>,
     last_musicbrainz: Option<Instant>,
     verbose: bool,
+    /// Artist names checked on Spotify, loaded from the cache when first needed.
+    artist_names: Option<BTreeMap<String, ArtistRecord>>,
 }
 
 impl Fetcher {
@@ -90,7 +92,64 @@ impl Fetcher {
             .build();
         let agent: ureq::Agent = config.into();
         let spotify = spotify.map(|c| spotify::Client::new(agent.clone(), c));
-        Fetcher { agent, cache, spotify, itunes_countries: vec!["us".into()], last_musicbrainz: None, verbose }
+        Fetcher {
+            agent,
+            cache,
+            spotify,
+            itunes_countries: vec!["us".into()],
+            last_musicbrainz: None,
+            verbose,
+            artist_names: None,
+        }
+    }
+
+    /// Split an artist list joined with ", " ("Ferst, Nila") into the artists
+    /// it names, without breaking up names that contain ", " themselves
+    /// ("Earth, Wind & Fire"). From the left, the longest run of pieces that
+    /// is an artist on Spotify is taken, then the rest is split the same way.
+    /// None unless every piece is confirmed and there are at least two
+    /// artists, or when Spotify isn't set up.
+    pub fn split_artist_list(&mut self, s: &str) -> Option<Vec<String>> {
+        self.spotify.as_ref()?;
+        let result = split_known_artists(s, |name| self.artist_exists(name));
+        match result {
+            Ok(names) => names,
+            Err(e) => {
+                self.log(&format!("Spotify artist search for \"{s}\": {e}"));
+                None
+            }
+        }
+    }
+
+    /// Whether Spotify has an artist with exactly this name, in any of the
+    /// languages names are compared in. Results are cached.
+    fn artist_exists(&mut self, name: &str) -> Result<bool, String> {
+        let key = normalize(name);
+        if key.is_empty() {
+            return Ok(false);
+        }
+        if self.artist_names.is_none() {
+            self.artist_names = Some(self.cache.artist_names());
+        }
+        if let Some(r) = self.artist_names.as_ref().and_then(|m| m.get(&key)).filter(|r| r.is_fresh()) {
+            return Ok(r.found);
+        }
+        let client = self.spotify.as_mut().ok_or("Spotify isn't set up")?;
+        let mut found = false;
+        for lang in spotify::languages() {
+            if client.artist_exists(name, lang.as_deref())? {
+                found = true;
+                break;
+            }
+        }
+        self.log(&format!("Spotify artist \"{name}\": {}", if found { "found" } else { "not found" }));
+        if let Some(names) = self.artist_names.as_mut() {
+            names.insert(key, ArtistRecord { found, checked_at: now() });
+            if let Err(e) = self.cache.save_artist_names(names) {
+                err!("warning: {e}");
+            }
+        }
+        Ok(found)
     }
 
     /// Look in this iTunes Store country first, then the US store.
@@ -1236,6 +1295,36 @@ fn name_score(c: &Candidate, artist: &str, album: &str, clean_album: &str) -> f3
     album_score * 2.0 + overlap(&c.artist, artist)
 }
 
+/// The splitting behind `Fetcher::split_artist_list`, with `exists` telling
+/// whether a name is an artist.
+fn split_known_artists(
+    s: &str,
+    mut exists: impl FnMut(&str) -> Result<bool, String>,
+) -> Result<Option<Vec<String>>, String> {
+    let parts: Vec<&str> = s.split(", ").map(str::trim).collect();
+    if parts.len() < 2 || parts.iter().any(|p| p.is_empty()) {
+        return Ok(None);
+    }
+    let mut names = Vec::new();
+    let mut i = 0;
+    while i < parts.len() {
+        let mut next = None;
+        for j in (i + 1..=parts.len()).rev() {
+            let candidate = parts[i..j].join(", ");
+            if exists(&candidate)? {
+                names.push(candidate);
+                next = Some(j);
+                break;
+            }
+        }
+        match next {
+            Some(j) => i = j,
+            None => return Ok(None),
+        }
+    }
+    Ok((names.len() >= 2).then_some(names))
+}
+
 /// Track titles that are the same, ignoring a bracketed suffix on one side
 /// ("Song" and "Song (Remastered)").
 fn titles_match(a: &str, b: &str) -> bool {
@@ -1318,6 +1407,27 @@ mod tests {
         assert_eq!(strip_store_suffix("ナーヴ・インパルス - EP"), "ナーヴ・インパルス");
         assert_eq!(strip_store_suffix("ポ"), "ポ");
         assert_eq!(strip_store_suffix("Offer - Single"), "Offer");
+    }
+
+    #[test]
+    fn splits_artist_lists_longest_first() {
+        let known = ["Earth", "Earth, Wind & Fire", "Neko Hacker", "Rika", "Tyler, The Creator", "Ferst", "Nila"];
+        let mut asked = Vec::new();
+        let mut split = |s: &str| {
+            split_known_artists(s, |n| {
+                asked.push(n.to_string());
+                Ok(known.contains(&n))
+            })
+            .unwrap()
+        };
+        assert_eq!(split("Earth, Wind & Fire"), None, "one artist");
+        assert_eq!(split("Earth, Wind & Fire, Neko Hacker").unwrap(), ["Earth, Wind & Fire", "Neko Hacker"]);
+        assert_eq!(split("Tyler, The Creator, Rika").unwrap(), ["Tyler, The Creator", "Rika"]);
+        assert_eq!(split("Ferst, Nila").unwrap(), ["Ferst", "Nila"]);
+        assert_eq!(split("Ferst, Unknown Person"), None, "every piece must be an artist");
+        assert_eq!(split("Neko Hacker"), None);
+        assert!(!asked.contains(&"Wind & Fire".to_string()), "never cut through a known name");
+        assert!(split_known_artists("A, B", |_| Err("offline".into())).is_err());
     }
 
     #[test]

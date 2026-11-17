@@ -133,8 +133,17 @@ foobar2000, MusicBee, Navidrome, Jellyfin, Kodi and Plexamp read (Apple Music
 ignores it). It's stored as `----:com.apple.iTunes:ARTISTS` in .m4a,
 `TXXX:ARTISTS` in .mp3 and repeated `ARTISTS` fields in .flac. The names come
 from Spotify or MusicBrainz when the album was found there, otherwise from
-the file's own artist list. Only a comma without a space separates names, so
-`Earth, Wind & Fire` stays one artist, and `Earth, Wind & Fire,Someone` is two.
+the file's own artist list:
+
+- A comma without a space always separates names (Sidify's
+  `Earth, Wind & Fire,Someone` is two artists).
+- A list joined with ", " is ambiguous, since names like `Earth, Wind & Fire`
+  contain ", " too. With Spotify set up, the names are checked on Spotify,
+  longest first: `Earth, Wind & Fire, Neko Hacker` is tried whole, then
+  `Earth, Wind & Fire` (an artist), then `Neko Hacker`. A piece only counts
+  when Spotify has an artist with exactly that name, and the list is only
+  split when every piece is confirmed. Each name's result is cached.
+
 Repair adds the tag to files without one; `--overwrite-tags` replaces it.
 
 TrackSplitter also identifies each album online and adds what it finds:
@@ -238,7 +247,7 @@ Some releases, especially smaller Japanese ones, aren't on Deezer at all, and
 their tracks get no ISRC.
 
 The only data sent to these services is the artist and album name, plus the
-track title for Spotify.
+track title for Spotify, and artist names when checking an artist list.
 
 ## Cache
 
@@ -253,6 +262,7 @@ albums/<source>-<id>.json   album metadata, including the full track list
 artwork/<source>-<id>.jpg   full-size cover
 lookups/<checksum>.json     which album a recorded artwork image belongs to
 scaled/<checksum>-<max>.jpg covers scaled down for embedding
+artists.json                artist names checked on Spotify
 ```
 
 Once an album is cached, any other track from it, in any recording, is tagged

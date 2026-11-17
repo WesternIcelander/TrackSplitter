@@ -128,10 +128,12 @@ pub struct Client {
     agent: ureq::Agent,
     creds: Credentials,
     token: Option<(String, Instant)>,
-    /// Where a long rate limit is remembered between runs.
+    /// Shared with other TrackSplitter processes using the same cache: when
+    /// the last request was made, and any long rate limit.
     limit_file: PathBuf,
     /// Unix time until which Spotify has asked this app to stop.
     blocked_until: Option<u64>,
+    /// This process's last request, for pacing if the file can't be used.
     last_request: Option<Instant>,
     /// Least time between requests.
     interval: Duration,
@@ -143,28 +145,57 @@ const MAX_RETRY_AFTER: u64 = 30;
 /// Default least time between requests, in milliseconds, to stay well
 /// under Spotify's rate limit.
 pub const DEFAULT_INTERVAL_MS: u64 = 1000;
-/// Remembers a long rate limit in the cache directory.
+/// In the cache directory: when the last Spotify request was made (by any
+/// TrackSplitter process using that cache), and until when Spotify has asked
+/// for no more requests.
 pub const LIMIT_FILE: &str = "spotify-rate-limit.json";
 
-#[derive(Serialize, Deserialize)]
-struct Limit {
-    until: u64,
+#[derive(Serialize, Deserialize, Default)]
+#[serde(rename_all = "camelCase")]
+struct Shared {
+    /// Unix time until which Spotify has asked for no more requests.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    until: Option<u64>,
+    /// Unix time in milliseconds of the last request.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    last_request_ms: Option<u64>,
 }
 
 fn unix_now() -> u64 {
+    unix_ms() / 1000
+}
+
+fn unix_ms() -> u64 {
     std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
-        .map_or(0, |d| d.as_secs())
+        .map_or(0, |d| d.as_millis() as u64)
+}
+
+/// Read and update the shared file while holding an exclusive lock on it, so
+/// processes take turns.
+fn with_shared<R>(path: &Path, f: impl FnOnce(&mut Shared) -> R) -> std::io::Result<R> {
+    use std::io::{Read, Seek};
+    if let Some(dir) = path.parent() {
+        std::fs::create_dir_all(dir)?;
+    }
+    let mut file = std::fs::OpenOptions::new().read(true).write(true).create(true).truncate(false).open(path)?;
+    file.lock()?;
+    let mut text = String::new();
+    file.read_to_string(&mut text)?;
+    let mut shared: Shared = serde_json::from_str(&text).unwrap_or_default();
+    let result = f(&mut shared);
+    let bytes = serde_json::to_vec(&shared).map_err(std::io::Error::other)?;
+    file.set_len(0)?;
+    file.rewind()?;
+    file.write_all(&bytes)?;
+    // The lock is released when the file is closed.
+    Ok(result)
 }
 
 impl Client {
     pub fn new(agent: ureq::Agent, creds: Credentials, cache_dir: &Path) -> Self {
         let limit_file = cache_dir.join(LIMIT_FILE);
-        let blocked_until = std::fs::read(&limit_file)
-            .ok()
-            .and_then(|b| serde_json::from_slice::<Limit>(&b).ok())
-            .map(|l| l.until)
-            .filter(|&t| t > unix_now());
+        let blocked_until = with_shared(&limit_file, |s| s.until).ok().flatten().filter(|&t| t > unix_now());
         Client {
             agent,
             creds,
@@ -189,11 +220,43 @@ impl Client {
     fn block(&mut self, secs: u64) {
         let until = unix_now() + secs;
         self.blocked_until = Some(until);
-        if let Ok(bytes) = serde_json::to_vec(&Limit { until }) {
-            if let Err(e) = crate::cache::write_atomic(&self.limit_file, &bytes) {
-                err!("warning: {e}");
+        if let Err(e) = with_shared(&self.limit_file, |s| s.until = Some(until)) {
+            err!("warning: cannot write {}: {e}", self.limit_file.display());
+        }
+    }
+
+    /// Wait until `interval` has passed since the last request made by any
+    /// process sharing the cache, and record this one. Picks up a long rate
+    /// limit another process ran into.
+    fn pace(&mut self) {
+        let interval = self.interval.as_millis() as u64;
+        let shared = with_shared(&self.limit_file, |s| {
+            if let Some(until) = s.until.filter(|&t| t > unix_now()) {
+                return Some(until);
+            }
+            let next = s.last_request_ms.map_or(0, |t| t + interval);
+            let now = unix_ms();
+            if next > now {
+                // Bounded, in case the recorded time is in the future.
+                std::thread::sleep(Duration::from_millis((next - now).min(interval)));
+            }
+            s.last_request_ms = Some(unix_ms());
+            None
+        });
+        match shared {
+            Ok(until) => {
+                if until.is_some() {
+                    self.blocked_until = until;
+                }
+            }
+            Err(_) => {
+                // The file can't be used: pace this process alone.
+                if let Some(wait) = self.last_request.map(|t| self.interval.saturating_sub(t.elapsed())) {
+                    std::thread::sleep(wait);
+                }
             }
         }
+        self.last_request = Some(Instant::now());
     }
 
     fn token(&mut self) -> Result<String, String> {
@@ -234,13 +297,12 @@ impl Client {
     /// expired token (401).
     fn get(&mut self, url: &str, query: &[(&str, &str)], lang: Option<&str>) -> Result<Value, String> {
         for attempt in 0..2 {
+            if self.blocked_until().is_none() {
+                self.pace();
+            }
             if let Some(until) = self.blocked_until() {
                 return Err(format!("rate limited for another {}", wait_text(until - unix_now())));
             }
-            if let Some(wait) = self.last_request.map(|t| self.interval.saturating_sub(t.elapsed())) {
-                std::thread::sleep(wait);
-            }
-            self.last_request = Some(Instant::now());
             let token = self.token()?;
             let mut req = self
                 .agent
@@ -420,6 +482,51 @@ pub fn languages() -> Vec<Option<String>> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn client(dir: &Path, interval_ms: u64) -> Client {
+        let creds = Credentials { client_id: String::new(), client_secret: String::new() };
+        let mut c = Client::new(ureq::Agent::new_with_defaults(), creds, dir);
+        c.set_interval(Duration::from_millis(interval_ms));
+        c
+    }
+
+    #[test]
+    fn processes_sharing_a_cache_take_turns() {
+        let dir = std::env::temp_dir().join(format!("tracksplitter-pace-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let start = Instant::now();
+        // Separate clients, each with its own handle on the file, like
+        // separate processes.
+        let threads: Vec<_> = (0..3)
+            .map(|_| {
+                let dir = dir.clone();
+                std::thread::spawn(move || {
+                    let mut c = client(&dir, 100);
+                    (0..3)
+                        .map(|_| {
+                            c.pace();
+                            start.elapsed()
+                        })
+                        .collect::<Vec<_>>()
+                })
+            })
+            .collect();
+        let mut times: Vec<Duration> = threads.into_iter().flat_map(|t| t.join().unwrap()).collect();
+        times.sort();
+        for pair in times.windows(2) {
+            assert!(pair[1] - pair[0] >= Duration::from_millis(95), "requests too close: {times:?}");
+        }
+        assert!(start.elapsed() >= Duration::from_millis(800), "9 requests, 100 ms apart");
+
+        // A long rate limit hit by one process is seen by the others.
+        client(&dir, 100).block(3600);
+        assert!(client(&dir, 100).blocked_until().is_some(), "read at start");
+        let mut late = client(&dir, 100);
+        late.blocked_until = None;
+        late.pace();
+        assert!(late.blocked_until().is_some(), "picked up while running");
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
 
     #[test]
     fn env_vars_take_precedence_over_the_file() {

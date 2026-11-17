@@ -236,7 +236,9 @@ Spotify limits how many requests an app can make in a rolling 30-second
 window, and the limit is low for apps in its free development mode.
 TrackSplitter waits at least 1 second between Spotify requests
 (`--spotify-interval <MS>` changes this) and honours short waits Spotify asks
-for. At that pace a whole library of a few thousand tracks needs an hour or
+for. The time of the last request is kept in the cache, so the spacing also
+holds across runs, and between TrackSplitter processes running at the same
+time with the same cache: they take turns. At that pace a whole library of a few thousand tracks needs an hour or
 two of Spotify lookups, which suits an overnight run. If Spotify asks for a longer pause, which can
 be many hours after a large run such as repairing a whole library with an
 empty cache, Spotify is skipped until then, in that run and later ones, and
@@ -275,7 +277,7 @@ artwork/<source>-<id>.jpg   full-size cover
 lookups/<checksum>.json     which album a recorded artwork image belongs to
 scaled/<checksum>-<max>.jpg covers scaled down for embedding
 artists.json                artist names checked on Spotify
-spotify-rate-limit.json     until when Spotify has asked TrackSplitter to stop
+spotify-rate-limit.json     time of the last Spotify request, and any block
 ```
 
 Once an album is cached, any other track from it, in any recording, is tagged

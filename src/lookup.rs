@@ -958,6 +958,7 @@ impl Fetcher {
                     number: u32_of(&t["trackNumber"])?,
                     title: str_of(&t["trackName"]),
                     artist: opt_str(&t["artistName"]),
+                    artists: Vec::new(),
                     isrc: None,
                     duration_ms: t["trackTimeMillis"].as_u64(),
                 })
@@ -990,6 +991,7 @@ impl Fetcher {
                     number: u32_of(&t["track_position"])?,
                     title: str_of(&t["title"]),
                     artist: opt_str(&t["artist"]["name"]),
+                    artists: Vec::new(),
                     isrc: opt_str(&t["isrc"]),
                     duration_ms: t["duration"].as_u64().map(|s| s * 1000),
                 })
@@ -1046,6 +1048,7 @@ impl Fetcher {
                     number,
                     title: str_of(&t["title"]),
                     artist: Some(credit(&t["artist-credit"])).filter(|s| !s.is_empty()),
+                    artists: array_of(&t["artist-credit"]).map(|c| str_of(&c["name"])).filter(|n| !n.is_empty()).collect(),
                     isrc: opt_str(&t["recording"]["isrcs"][0]),
                     duration_ms: t["length"].as_u64(),
                 });

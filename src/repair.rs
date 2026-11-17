@@ -22,11 +22,11 @@ use crate::silence;
 use crate::{build_tags, make_fetcher, Common, Entry, Matched, Report};
 use lofty::config::{ParseOptions, WriteOptions};
 use lofty::file::{AudioFile, TaggedFileExt};
-use lofty::mp4::{AtomData, AtomIdent, Mp4File};
+use lofty::mp4::{Atom, AtomData, AtomIdent, Mp4File};
 use lofty::mpeg::MpegFile;
 use lofty::picture::{Picture, PictureType};
 use lofty::prelude::*;
-use lofty::tag::{Tag, TagType};
+use lofty::tag::{ItemValue, Tag, TagItem, TagType};
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 use std::rc::Rc;
@@ -99,6 +99,8 @@ const TEXT_KEYS: [&str; 7] = ["album_artist", "isrc", "date", "genre", "copyrigh
 struct FileInfo {
     title: String,
     artist: String,
+    /// The ARTISTS tag: each of the track's artists.
+    artists: Vec<String>,
     album: String,
     album_artist: String,
     duration: Option<f64>,
@@ -117,6 +119,8 @@ struct FileInfo {
 #[derive(Debug, PartialEq)]
 enum Change {
     Text(&'static str, String),
+    /// The ARTISTS tag, one value per artist.
+    Artists(Vec<String>),
     Track(Option<u32>, Option<u32>),
     Disc(Option<u32>, Option<u32>),
 }
@@ -136,6 +140,7 @@ impl Change {
                 "publisher" => "label".into(),
                 k => k.to_string(),
             },
+            Change::Artists(names) => format!("artists ({})", names.join("; ")),
             Change::Track(n, t) => format!("track {}", pair((n, t))),
             Change::Disc(n, t) => format!("disc {}", pair((n, t))),
         }
@@ -245,7 +250,8 @@ pub fn run(args: RepairArgs) -> Result<(), String> {
             album_artist: info.album_artist.clone(),
             artwork: None,
         };
-        let changes = plan(&info, &build_tags(&entry, album, track), args.overwrite_tags);
+        let artists = cache::track_artists(&info.artist, track);
+        let changes = plan(&info, &build_tags(&entry, album, track), &artists, args.overwrite_tags);
 
         // Cover: add one if the file has none; with --overwrite-tags, replace
         // it with a larger one.
@@ -551,8 +557,9 @@ fn outcome_to_result(o: Outcome) -> Result<Rc<AlbumInfo>, String> {
 /// Decide what to change. Title, artist and album are the file's own and are
 /// never changed, except that artist lists get the space missing after their
 /// commas ("A,B" becomes "A, B"). Album artist is only ever filled in, or
-/// spaced the same way.
-fn plan(info: &FileInfo, desired: &[(&'static str, String)], overwrite: bool) -> Vec<Change> {
+/// spaced the same way. `artists` is the list for the ARTISTS tag, added when
+/// the file has none (or replaced with `overwrite`).
+fn plan(info: &FileInfo, desired: &[(&'static str, String)], artists: &[String], overwrite: bool) -> Vec<Change> {
     let mut changes = Vec::new();
     let spaced = cache::space_commas(&info.artist);
     if spaced != info.artist {
@@ -563,6 +570,9 @@ fn plan(info: &FileInfo, desired: &[(&'static str, String)], overwrite: bool) ->
         if spaced != *aa {
             changes.push(Change::Text("album_artist", spaced));
         }
+    }
+    if !artists.is_empty() && (info.artists.is_empty() || (overwrite && info.artists != artists)) {
+        changes.push(Change::Artists(artists.to_vec()));
     }
     let merge = |cur: (Option<u32>, Option<u32>), new: (Option<u32>, Option<u32>)| {
         if overwrite {
@@ -694,6 +704,7 @@ fn read_info(path: &Path, ext: &str) -> Result<FileInfo, String> {
         let s = |v: Option<std::borrow::Cow<'_, str>>| v.map(|c| c.trim().to_string()).unwrap_or_default();
         info.title = s(t.title());
         info.artist = s(t.artist());
+        info.artists = t.get_strings(ItemKey::TrackArtists).map(|a| a.trim().to_string()).filter(|a| !a.is_empty()).collect();
         info.album = s(t.album());
         info.album_artist = t.get_string(ItemKey::AlbumArtist).unwrap_or_default().trim().to_string();
         for k in TEXT_KEYS {
@@ -750,6 +761,11 @@ fn atom_int(d: &AtomData) -> Option<u64> {
 }
 
 /// Apply the changes (and cover) to the file in place.
+/// Add an ARTISTS tag to a file TrackSplitter just wrote (.m4a, .mp3, .flac).
+pub(crate) fn write_artists(path: &Path, names: &[String]) -> Result<(), String> {
+    write_tags(path, &extension(path), &[Change::Artists(names.to_vec())], None, &[])
+}
+
 fn write_tags(
     path: &Path,
     ext: &str,
@@ -766,12 +782,22 @@ fn write_tags(
         }
         None => None,
     };
+    // .m4a: ARTISTS goes in one freeform item holding every name. Through
+    // lofty's generic tag each name would become an item of its own.
+    let is_mp4 = matches!(ext, "m4a" | "m4b" | "mp4");
     let edit = |tag: &mut Tag| {
         for c in changes {
             match c {
+                Change::Artists(_) if is_mp4 => {}
                 Change::Text(k, v) => {
                     if let Some(ik) = item_key(k) {
                         tag.insert_text(ik, v.clone());
+                    }
+                }
+                Change::Artists(names) => {
+                    tag.remove_key(ItemKey::TrackArtists);
+                    for n in names {
+                        tag.push(TagItem::new(ItemKey::TrackArtists, ItemValue::Text(n.clone())));
                     }
                 }
                 Change::Track(n, t) => {
@@ -813,7 +839,19 @@ fn write_tags(
             }
             let (rest, mut tag) = ilst.split_tag();
             edit(&mut tag);
-            rest.merge_tag(tag).save_to_path(path, WriteOptions::default()).map_err(|e| err(&e))
+            let mut ilst = rest.merge_tag(tag);
+            if let Some(names) = changes.iter().find_map(|c| match c {
+                Change::Artists(n) => Some(n),
+                _ => None,
+            }) {
+                let ident = AtomIdent::Freeform { mean: "com.apple.iTunes".into(), name: "ARTISTS".into() };
+                ilst.remove(&ident).for_each(drop);
+                let data = names.iter().map(|n| AtomData::UTF8(n.clone())).collect();
+                if let Some(atom) = Atom::from_collection(ident, data) {
+                    ilst.insert(atom);
+                }
+            }
+            ilst.save_to_path(path, WriteOptions::default()).map_err(|e| err(&e))
         }
         "mp3" => {
             let mut mp3 = MpegFile::read_from(&mut file, ParseOptions::new()).map_err(|e| err(&e))?;
@@ -863,7 +901,7 @@ mod tests {
     #[test]
     fn fills_only_missing_values() {
         let i = info(&[("genre", "Mine"), ("album_artist", "Me")], (Some(5), None));
-        let c = plan(&i, &desired(), false);
+        let c = plan(&i, &desired(), &[], false);
         assert_eq!(
             c,
             vec![Change::Track(Some(5), Some(62)), Change::Text("date", "2017-02-21".into())],
@@ -874,8 +912,40 @@ mod tests {
     #[test]
     fn overwrite_replaces_values_except_album_artist() {
         let i = info(&[("genre", "Mine"), ("album_artist", "Me"), ("date", "2017-02-21")], (Some(5), None));
-        let c = plan(&i, &desired(), true);
+        let c = plan(&i, &desired(), &[], true);
         assert_eq!(c, vec![Change::Track(Some(22), Some(62)), Change::Text("genre", "Soundtrack".into())]);
+    }
+
+    #[test]
+    fn artists_tag_round_trips_in_every_format() {
+        let dir = std::env::temp_dir().join(format!("tracksplitter-artists-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let names = vec!["Earth, Wind & Fire".to_string(), "Neko Hacker".to_string(), "Rika".to_string()];
+        for ext in ["m4a", "mp3", "flac"] {
+            let path = dir.join(format!("a.{ext}"));
+            if !ffmpeg(&["-metadata", "artist=A"], &path) {
+                eprintln!("ffmpeg not available; skipping");
+                return;
+            }
+            write_artists(&path, &names).unwrap();
+            write_artists(&path, &names).unwrap();
+            assert_eq!(read_info(&path, ext).unwrap().artists, names, "{ext}");
+            if ext == "m4a" {
+                let bytes = std::fs::read(&path).unwrap();
+                assert_eq!(bytes.windows(7).filter(|w| w == b"ARTISTS").count(), 1, "one item holds every name");
+            }
+        }
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn adds_artists_tag_when_missing() {
+        let names = vec!["Neko Hacker".to_string(), "Rika".to_string()];
+        let mut i = info(&[], (None, None));
+        assert_eq!(plan(&i, &[], &names, false), vec![Change::Artists(names.clone())]);
+        i.artists = vec!["Someone".into(), "Else".into()];
+        assert!(plan(&i, &[], &names, false).is_empty(), "keeps the file's own");
+        assert_eq!(plan(&i, &[], &names, true), vec![Change::Artists(names.clone())]);
     }
 
     #[test]
@@ -883,7 +953,7 @@ mod tests {
         let mut i = info(&[("album_artist", "Pure 100%,Dorothy")], (None, None));
         i.artist = "Pure 100%,Dorothy".into();
         assert_eq!(
-            plan(&i, &[], false),
+            plan(&i, &[], &[], false),
             vec![
                 Change::Text("artist", "Pure 100%, Dorothy".into()),
                 Change::Text("album_artist", "Pure 100%, Dorothy".into()),
@@ -891,7 +961,7 @@ mod tests {
         );
         i.artist = "Earth, Wind & Fire".into();
         i.text.clear();
-        assert!(plan(&i, &[], false).is_empty(), "already spaced");
+        assert!(plan(&i, &[], &[], false).is_empty(), "already spaced");
     }
 
     #[test]
@@ -900,8 +970,8 @@ mod tests {
             &[("album_artist", "AA"), ("date", "2017-02-21"), ("genre", "Soundtrack")],
             (Some(22), Some(62)),
         );
-        assert!(plan(&i, &desired(), false).is_empty());
-        assert!(plan(&i, &desired(), true).is_empty());
+        assert!(plan(&i, &desired(), &[], false).is_empty());
+        assert!(plan(&i, &desired(), &[], true).is_empty());
     }
 
     fn ffmpeg(args: &[&str], out: &Path) -> bool {

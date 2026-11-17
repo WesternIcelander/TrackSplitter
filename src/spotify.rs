@@ -281,6 +281,7 @@ fn track(t: &Value) -> Option<TrackInfo> {
         number: t["track_number"].as_u64().filter(|&n| n > 0)? as u32,
         title: s(&t["name"]),
         artist: Some(names(&t["artists"]).join(", ")).filter(|a| !a.is_empty()),
+        artists: names(&t["artists"]),
         isrc: None,
         duration_ms: t["duration_ms"].as_u64(),
     })

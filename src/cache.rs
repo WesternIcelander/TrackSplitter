@@ -70,6 +70,10 @@ pub struct TrackInfo {
     pub title: String,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub artist: Option<String>,
+    /// Each of the track's artists, when the source lists them separately
+    /// (Spotify, MusicBrainz).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub artists: Vec<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub isrc: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -278,6 +282,38 @@ pub fn space_commas(s: &str) -> String {
     out
 }
 
+/// Split an artist list joined with commas but no spaces ("Neko Hacker,Rika",
+/// as Sidify writes Spotify's artist list) into its names. A comma followed by
+/// a space is part of a name ("Tyler, The Creator"), and commas between digits
+/// are left alone.
+pub fn split_artists(s: &str) -> Vec<String> {
+    let chars: Vec<char> = s.chars().collect();
+    let mut names = Vec::new();
+    let mut cur = String::new();
+    for (i, &c) in chars.iter().enumerate() {
+        let (prev, next) = (i.checked_sub(1).map(|j| chars[j]), chars.get(i + 1).copied());
+        let digits = prev.is_some_and(|p| p.is_ascii_digit()) && next.is_some_and(|n| n.is_ascii_digit());
+        if c == ',' && next.is_some_and(|n| !n.is_whitespace()) && !digits {
+            names.push(std::mem::take(&mut cur));
+        } else {
+            cur.push(c);
+        }
+    }
+    names.push(cur);
+    names.into_iter().map(|n| n.trim().to_string()).filter(|n| !n.is_empty()).collect()
+}
+
+/// The names for a file's ARTISTS tag: the source's list for the track if it
+/// has one, otherwise the file's own comma-joined list. Empty when there's
+/// only one artist.
+pub fn track_artists(artist: &str, track: Option<&TrackInfo>) -> Vec<String> {
+    let names = match track.filter(|t| !t.artists.is_empty()) {
+        Some(t) => t.artists.clone(),
+        None => split_artists(artist),
+    };
+    if names.len() >= 2 { names } else { Vec::new() }
+}
+
 /// `normalize` for track titles, also treating abbreviations as the words
 /// they stand for: "Song, Pt. 2" and "Song (Part 2)" compare equal.
 pub fn normalize_title(s: &str) -> String {
@@ -354,6 +390,7 @@ mod tests {
                     number,
                     title: title.into(),
                     artist: None,
+                    artists: Vec::new(),
                     isrc: None,
                     duration_ms,
                 })
@@ -378,6 +415,29 @@ mod tests {
         assert_eq!(a.find_track("Possum Springs", None).unwrap().number, 2);
         assert_eq!(a.find_track("Intro", None).unwrap().number, 3);
         assert!(a.find_track("Unknown", None).is_none());
+    }
+
+    #[test]
+    fn splits_artist_lists() {
+        assert_eq!(split_artists("Pure 100%,Cenji,juu"), ["Pure 100%", "Cenji", "juu"]);
+        assert_eq!(split_artists("Tyler, The Creator,Kali Uchis"), ["Tyler, The Creator", "Kali Uchis"]);
+        assert_eq!(split_artists("10,000 Maniacs"), ["10,000 Maniacs"]);
+        assert_eq!(split_artists("Neko Hacker"), ["Neko Hacker"]);
+
+        assert_eq!(track_artists("Neko Hacker,Rika", None), ["Neko Hacker", "Rika"]);
+        assert!(track_artists("Neko Hacker", None).is_empty(), "one artist: no tag");
+        let mut t = TrackInfo {
+            disc: 1,
+            number: 1,
+            title: "T".into(),
+            artist: None,
+            artists: vec!["MOTTO MUSIC".into(), "Panno Mimimi".into()],
+            isrc: None,
+            duration_ms: None,
+        };
+        assert_eq!(track_artists("MOTTO MUSIC", Some(&t)), ["MOTTO MUSIC", "Panno Mimimi"], "source wins");
+        t.artists = vec!["Neko Hacker".into()];
+        assert!(track_artists("Neko Hacker,Rika", Some(&t)).is_empty(), "source says one artist");
     }
 
     #[test]

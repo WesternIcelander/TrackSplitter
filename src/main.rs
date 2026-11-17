@@ -368,6 +368,7 @@ fn run(cli: SplitArgs) -> Result<(), String> {
         };
 
         let tags = if cli.format.supports_tags() { build_tags(entry, album, track) } else { Vec::new() };
+        let artists = if cli.format.supports_tags() { cache::track_artists(&entry.artist, track) } else { Vec::new() };
         // ffmpeg drops ISRC, label and barcode from .m4a; they're added afterwards.
         let (tags, freeform) = match cli.format {
             Format::M4a => m4a::split_tags(tags),
@@ -436,6 +437,12 @@ fn run(cli: SplitArgs) -> Result<(), String> {
             if let Err(e) = m4a::write_freeform(&out_path, &freeform) {
                 err!("[{num}] warning: {e}");
                 attention.push(format!("{e}; ISRC/label/barcode not saved"));
+            }
+        }
+        if !artists.is_empty() {
+            if let Err(e) = repair::write_artists(&out_path, &artists) {
+                err!("[{num}] warning: {e}");
+                attention.push(format!("{e}; ARTISTS not saved"));
             }
         }
         if !cli.no_dropout_check {
@@ -918,7 +925,8 @@ fn fmt_time(secs: f64) -> String {
 }
 
 fn display_name(e: &Entry, num: usize) -> String {
-    match (e.artist.trim(), e.title.trim()) {
+    let artist = cache::space_commas(&e.artist);
+    match (artist.trim(), e.title.trim()) {
         ("", "") => format!("Track {num}"),
         ("", t) => t.to_string(),
         (a, "") => a.to_string(),

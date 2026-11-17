@@ -127,6 +127,16 @@ Artist lists written without a space after the comma, such as
 `Neko Hacker, Rika`. Commas between digits, as in `10,000 Maniacs`, are left
 alone.
 
+Tracks with more than one artist also get an `ARTISTS` tag with each name as a
+separate value, the convention MusicBrainz Picard uses and players such as
+foobar2000, MusicBee, Navidrome, Jellyfin, Kodi and Plexamp read (Apple Music
+ignores it). It's stored as `----:com.apple.iTunes:ARTISTS` in .m4a,
+`TXXX:ARTISTS` in .mp3 and repeated `ARTISTS` fields in .flac. The names come
+from Spotify or MusicBrainz when the album was found there, otherwise from
+the file's own artist list. Only a comma without a space separates names, so
+`Earth, Wind & Fire` stays one artist, and `Earth, Wind & Fire,Someone` is two.
+Repair adds the tag to files without one; `--overwrite-tags` replaces it.
+
 TrackSplitter also identifies each album online and adds what it finds:
 
 - track number and the number of tracks on the disc (`22/62`)

@@ -252,8 +252,9 @@ fn main() -> ExitCode {
 pub(crate) fn spotify_notice(fetcher: Option<&Fetcher>, report: &mut Report) {
     if let Some(until) = fetcher.and_then(Fetcher::spotify_blocked_until) {
         let now = cache::now();
+        let reason = spotify::reason_text(fetcher.and_then(Fetcher::spotify_block_reason));
         report.notice(format!(
-            "Spotify is rate limiting this app for another {} (until {} UTC), so Spotify lookups were skipped. \
+            "Spotify is rate limiting this app{reason} for another {} (until {} UTC), so Spotify lookups were skipped. \
              Run again after that to fill in what's missing.",
             spotify::wait_text(until.saturating_sub(now)),
             utc_time(until)

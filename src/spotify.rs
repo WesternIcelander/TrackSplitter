@@ -133,6 +133,8 @@ pub struct Client {
     limit_file: PathBuf,
     /// Unix time until which Spotify has asked this app to stop.
     blocked_until: Option<u64>,
+    /// The reason Spotify gave for it.
+    block_reason: Option<String>,
     /// This process's last request, for pacing if the file can't be used.
     last_request: Option<Instant>,
     /// Least time between requests.
@@ -159,6 +161,10 @@ struct Shared {
     /// Unix time in milliseconds of the last request.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     last_request_ms: Option<u64>,
+    /// The `reason` Spotify gave with that long rate limit, if any
+    /// ("QUOTA_EXCEEDED").
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    reason: Option<String>,
 }
 
 fn unix_now() -> u64 {
@@ -195,13 +201,17 @@ fn with_shared<R>(path: &Path, f: impl FnOnce(&mut Shared) -> R) -> std::io::Res
 impl Client {
     pub fn new(agent: ureq::Agent, creds: Credentials, cache_dir: &Path) -> Self {
         let limit_file = cache_dir.join(LIMIT_FILE);
-        let blocked_until = with_shared(&limit_file, |s| s.until).ok().flatten().filter(|&t| t > unix_now());
+        let (blocked_until, block_reason) = with_shared(&limit_file, |s| (s.until, s.reason.clone()))
+            .ok()
+            .filter(|(until, _)| until.is_some_and(|t| t > unix_now()))
+            .unwrap_or_default();
         Client {
             agent,
             creds,
             token: None,
             limit_file,
             blocked_until,
+            block_reason,
             last_request: None,
             interval: Duration::from_millis(DEFAULT_INTERVAL_MS),
         }
@@ -217,10 +227,19 @@ impl Client {
         self.blocked_until.filter(|&t| t > unix_now())
     }
 
-    fn block(&mut self, secs: u64) {
+    /// The reason Spotify gave for the current long rate limit, if any.
+    pub fn block_reason(&self) -> Option<&str> {
+        self.blocked_until().and(self.block_reason.as_deref())
+    }
+
+    fn block(&mut self, secs: u64, reason: Option<String>) {
         let until = unix_now() + secs;
         self.blocked_until = Some(until);
-        if let Err(e) = with_shared(&self.limit_file, |s| s.until = Some(until)) {
+        self.block_reason = reason.clone();
+        if let Err(e) = with_shared(&self.limit_file, |s| {
+            s.until = Some(until);
+            s.reason = reason;
+        }) {
             err!("warning: cannot write {}: {e}", self.limit_file.display());
         }
     }
@@ -232,7 +251,7 @@ impl Client {
         let interval = self.interval.as_millis() as u64;
         let shared = with_shared(&self.limit_file, |s| {
             if let Some(until) = s.until.filter(|&t| t > unix_now()) {
-                return Some(until);
+                return Some((until, s.reason.clone()));
             }
             let next = s.last_request_ms.map_or(0, |t| t + interval);
             let now = unix_ms();
@@ -244,11 +263,11 @@ impl Client {
             None
         });
         match shared {
-            Ok(until) => {
-                if until.is_some() {
-                    self.blocked_until = until;
-                }
+            Ok(Some((until, reason))) => {
+                self.blocked_until = Some(until);
+                self.block_reason = reason;
             }
+            Ok(None) => {}
             Err(_) => {
                 // The file can't be used: pace this process alone.
                 if let Some(wait) = self.last_request.map(|t| self.interval.saturating_sub(t.elapsed())) {
@@ -301,7 +320,11 @@ impl Client {
                 self.pace();
             }
             if let Some(until) = self.blocked_until() {
-                return Err(format!("rate limited for another {}", wait_text(until - unix_now())));
+                return Err(format!(
+                    "rate limited for another {}{}",
+                    wait_text(until - unix_now()),
+                    reason_text(self.block_reason.as_deref())
+                ));
             }
             let token = self.token()?;
             let mut req = self
@@ -328,9 +351,18 @@ impl Client {
                         .and_then(|v| v.to_str().ok())
                         .and_then(|v| v.trim().parse::<u64>().ok())
                         .unwrap_or(5);
+                    // Since July 2026 a used-up quota says so in the body:
+                    // {"error": {"reason": "QUOTA_EXCEEDED", ...}}.
+                    let reason = resp
+                        .body_mut()
+                        .read_json::<Value>()
+                        .ok()
+                        .and_then(|v| v["error"]["reason"].as_str().map(str::to_string))
+                        .filter(|r| !r.is_empty());
                     if wait > MAX_RETRY_AFTER {
-                        self.block(wait);
-                        return Err(format!("rate limited for {}", wait_text(wait)));
+                        let text = reason_text(reason.as_deref());
+                        self.block(wait, reason);
+                        return Err(format!("rate limited for {}{text}", wait_text(wait)));
                     }
                     std::thread::sleep(Duration::from_secs(wait));
                 }
@@ -427,6 +459,15 @@ fn track(t: &Value) -> Option<TrackInfo> {
 }
 
 /// "12 h 13 min", "45 s"
+/// " (quota exceeded)" for Spotify's 429 `reason`, or "" without one.
+pub fn reason_text(reason: Option<&str>) -> String {
+    match reason {
+        None => String::new(),
+        Some("QUOTA_EXCEEDED") => " (quota exceeded)".into(),
+        Some(r) => format!(" ({r})"),
+    }
+}
+
 pub fn wait_text(secs: u64) -> String {
     match secs {
         0..60 => format!("{secs} s"),
@@ -489,6 +530,24 @@ mod tests {
     }
 
     #[test]
+    fn describes_rate_limit_reasons() {
+        assert_eq!(reason_text(Some("QUOTA_EXCEEDED")), " (quota exceeded)");
+        assert_eq!(reason_text(Some("SOMETHING_ELSE")), " (SOMETHING_ELSE)");
+        assert_eq!(reason_text(None), "");
+    }
+
+    #[test]
+    fn a_saved_rate_limit_keeps_its_reason() {
+        let dir = std::env::temp_dir().join(format!("tracksplitter-reason-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        client(&dir, 0).block(3600, Some("QUOTA_EXCEEDED".into()));
+        let c = client(&dir, 0);
+        assert!(c.blocked_until().is_some());
+        assert_eq!(c.block_reason(), Some("QUOTA_EXCEEDED"));
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
     fn processes_sharing_a_cache_take_turns() {
         let dir = std::env::temp_dir().join(format!("tracksplitter-pace-{}", std::process::id()));
         std::fs::create_dir_all(&dir).unwrap();
@@ -517,7 +576,7 @@ mod tests {
         assert!(start.elapsed() >= Duration::from_millis(800), "9 requests, 100 ms apart");
 
         // A long rate limit hit by one process is seen by the others.
-        client(&dir, 100).block(3600);
+        client(&dir, 100).block(3600, None);
         assert!(client(&dir, 100).blocked_until().is_some(), "read at start");
         let mut late = client(&dir, 100);
         late.blocked_until = None;

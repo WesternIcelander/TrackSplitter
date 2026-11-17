@@ -279,7 +279,7 @@ artwork/<source>-<id>.jpg   full-size cover
 lookups/<checksum>.json     which album a recorded artwork image belongs to
 scaled/<checksum>-<max>.jpg covers scaled down for embedding
 artists.json                artist names checked on Spotify
-spotify-rate-limit.json     time of the last Spotify request, and any block
+spotify-rate-limit.json     time of the last Spotify request, and any block and its reason
 ```
 
 Once an album is cached, any other track from it, in any recording, is tagged

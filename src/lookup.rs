@@ -171,6 +171,11 @@ impl Fetcher {
         self.spotify.as_ref().and_then(|c| c.blocked_until())
     }
 
+    /// The reason Spotify gave for that rate limit, if any.
+    pub fn spotify_block_reason(&self) -> Option<&str> {
+        self.spotify.as_ref().and_then(|c| c.block_reason())
+    }
+
     /// Least time between Spotify requests.
     pub fn set_spotify_interval(&mut self, interval: Duration) {
         if let Some(c) = self.spotify.as_mut() {

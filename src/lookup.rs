@@ -1025,8 +1025,10 @@ impl Fetcher {
 
     /// MusicBrainz allows one request per second and answers 503 when rate limiting.
     fn musicbrainz(&mut self, url: &str, query: &[(&str, &str)]) -> Result<Value, String> {
-        // MusicBrainz allows about one request a second and answers 503 when
-        // busy; back off further each time.
+        // MusicBrainz allows each IP about one request a second on average
+        // (and all clients together about 300). Over either limit, it answers
+        // 503 to every request until the rate drops, so each retry waits
+        // longer.
         const GAPS_MS: [u64; 4] = [1100, 3000, 6000, 12000];
         for (attempt, gap) in GAPS_MS.into_iter().enumerate() {
             if let Some(last) = self.last_musicbrainz {

@@ -133,6 +133,8 @@ pub struct Client {
     limit_file: PathBuf,
     /// Where each request is logged (`REQUEST_LOG`).
     request_log: PathBuf,
+    /// A mock server to send requests to instead, in tests.
+    redirect: Option<String>,
     /// Unix time until which Spotify has asked this app to stop.
     blocked_until: Option<u64>,
     /// The reason Spotify gave for it.
@@ -259,6 +261,7 @@ impl Client {
             token: None,
             limit_file,
             request_log,
+            redirect: None,
             blocked_until,
             block_reason,
             last_request: None,
@@ -329,6 +332,11 @@ impl Client {
 
     /// Append a request to the request log. Failures are ignored: the log is
     /// only for diagnosis.
+    #[cfg(test)]
+    pub fn redirect_to(&mut self, base: &str) {
+        self.redirect = Some(base.to_string());
+    }
+
     fn log_request(&self, endpoint: &str, r: &Logged) {
         let ms = if r.sent > 0 { r.sent } else { unix_ms() };
         let mut entry = serde_json::json!({
@@ -369,7 +377,7 @@ impl Client {
         let sent = unix_ms();
         let resp = self
             .agent
-            .post("https://accounts.spotify.com/api/token")
+            .post(crate::lookup::redirected(self.redirect.as_deref(), "https://accounts.spotify.com/api/token"))
             .config()
             .http_status_as_error(false)
             .build()
@@ -415,7 +423,7 @@ impl Client {
             let endpoint = endpoint_name(url, query);
             let mut req = self
                 .agent
-                .get(url)
+                .get(crate::lookup::redirected(self.redirect.as_deref(), url))
                 .config()
                 .http_status_as_error(false)
                 .build()

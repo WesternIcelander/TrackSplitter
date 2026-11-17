@@ -80,6 +80,12 @@ pub struct Fetcher {
     itunes_countries: Vec<String>,
     last_musicbrainz: Option<Instant>,
     verbose: bool,
+    /// When this Fetcher was made: misses recorded since then are trusted
+    /// even with `--refresh-lookup`.
+    started: u64,
+    /// Tests send every request here instead ("http://127.0.0.1:1234"), with
+    /// the original host as the first part of the path.
+    redirect: Option<String>,
     /// Artist names checked on Spotify, loaded from the cache when first needed.
     artist_names: Option<BTreeMap<String, ArtistRecord>>,
 }
@@ -107,6 +113,8 @@ impl Fetcher {
             itunes_countries: vec!["us".into()],
             last_musicbrainz: None,
             verbose,
+            started: now(),
+            redirect: None,
             artist_names: None,
         }
     }
@@ -654,10 +662,11 @@ impl Fetcher {
         Outcome::Found { album: Box::new(album), cached: false }
     }
 
-    /// Identify the album of an entry recorded without artwork. First Spotify,
-    /// for a track whose title, artist and album all match exactly; then iTunes
+    /// Identify the album of an entry recorded without artwork. First iTunes
     /// and Deezer, for an album whose name and artist match exactly and that
-    /// contains the track (marked `name_only`, since no cover can be compared).
+    /// contains the track (marked `name_only`, since no cover can be compared);
+    /// then Spotify, for a track whose title, artist and album all match
+    /// exactly.
     pub fn lookup_by_name(&mut self, q: &Query, refresh: bool) -> Outcome {
         if q.album.trim().is_empty() || q.title.trim().is_empty() {
             return not_found("no artwork recorded, and no album and title to match by name");
@@ -668,17 +677,32 @@ impl Fetcher {
             return not_found("no match by name on a recent run (use --refresh-lookup to search again)");
         }
         let mut errors = Vec::new();
-        if spotify {
-            match self.spotify_lookup(q, None) {
-                Ok(Some(album)) => return self.save(album, &key, q),
-                Ok(None) => {}
-                Err(e) => errors.push(format!("Spotify: {e}")),
-            }
-        }
+        // iTunes and Deezer first: they have no daily quota, and Spotify's is
+        // small. Their matches are marked `name_only`.
         match self.name_lookup(q) {
             Ok(Some(album)) => return self.save(album, &key, q),
             Ok(None) => {}
             Err(e) => errors.push(e),
+        }
+        if spotify {
+            // When Spotify had nothing for another track of this album, it
+            // won't for this one either: one search per album, not per track.
+            let album_key = format!("spotify-name-{}", checksum(alias(q).as_bytes()));
+            let missed = self
+                .cache
+                .lookup(&album_key)
+                .is_some_and(|r| r.is_fresh_miss(true) && (!refresh || r.checked_at >= self.started));
+            if missed {
+                self.log("Spotify: nothing for this album on a recent search; skipped");
+            } else {
+                match self.spotify_lookup(q, None) {
+                    Ok(Some(album)) => return self.save(album, &key, q),
+                    Ok(None) => {
+                        let _ = self.cache.save_lookup(&album_key, None, &alias(q), true);
+                    }
+                    Err(e) => errors.push(format!("Spotify: {e}")),
+                }
+            }
         }
         let searched = if spotify { "Spotify, iTunes or Deezer" } else { "iTunes or Deezer" };
         if errors.is_empty() {
@@ -944,8 +968,21 @@ impl Fetcher {
         }
     }
 
+    /// Send all requests, Spotify's included, to a mock server.
+    #[cfg(test)]
+    pub fn redirect_to(&mut self, base: &str) {
+        self.redirect = Some(base.to_string());
+        if let Some(c) = self.spotify.as_mut() {
+            c.redirect_to(base);
+        }
+    }
+
+    fn url(&self, url: &str) -> String {
+        redirected(self.redirect.as_deref(), url)
+    }
+
     fn get_json(&self, url: &str, query: &[(&str, &str)]) -> Result<Value, String> {
-        let mut req = self.agent.get(url);
+        let mut req = self.agent.get(self.url(url));
         for (k, v) in query {
             req = req.query(*k, *v);
         }
@@ -959,7 +996,7 @@ impl Fetcher {
     fn download_image(&self, url: &str) -> Result<(DynamicImage, Vec<u8>, ImageFormat), String> {
         let bytes = self
             .agent
-            .get(url)
+            .get(self.url(url))
             .call()
             .map_err(|e| e.to_string())?
             .body_mut()
@@ -1379,6 +1416,15 @@ fn name_score(c: &Candidate, artist: &str, album: &str, clean_album: &str) -> f3
     album_score * 2.0 + overlap(&c.artist, artist)
 }
 
+/// `url` sent to `base` instead, if set: "https://api.deezer.com/x" becomes
+/// "http://127.0.0.1:1234/api.deezer.com/x".
+pub fn redirected(base: Option<&str>, url: &str) -> String {
+    match (base, url.strip_prefix("https://")) {
+        (Some(b), Some(rest)) => format!("{b}/{rest}"),
+        _ => url.to_string(),
+    }
+}
+
 /// Record the result of searching for the artist `key` (`spotify`: whether
 /// Spotify was among the sources asked), along with every artist name the
 /// searches returned.
@@ -1616,6 +1662,193 @@ mod tests {
         assert!(rec.spotify, "the miss should be marked as checked on Spotify");
         eprintln!("artists.json now has {} names", names.len());
         assert!(f.spotify_blocked_until().is_none(), "Spotify is rate limiting again");
+    }
+
+    // ---- against a mock server ------------------------------------------
+
+    use crate::mock::{self, MockServer, Reply};
+
+    const TOKEN: &str = r#"{"access_token":"t","expires_in":3600}"#;
+
+    /// A Fetcher with Spotify set up, sending everything to `server`, with
+    /// a fresh cache.
+    fn mock_fetcher(server: &MockServer, name: &str) -> (Fetcher, std::path::PathBuf) {
+        let dir = std::env::temp_dir().join(format!("tracksplitter-mock-{name}-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let creds = Credentials { client_id: "id".into(), client_secret: "secret".into() };
+        let mut f = Fetcher::new(Cache::new(dir.clone()), false, Some(creds));
+        f.redirect_to(&server.base);
+        f.set_spotify_interval(Duration::ZERO);
+        (f, dir)
+    }
+
+    /// A query parameter of a decoded request path.
+    fn param<'a>(path: &'a str, name: &str) -> &'a str {
+        let query = path.split_once('?').map_or("", |(_, q)| q);
+        query.split('&').find_map(|kv| kv.strip_prefix(name)?.strip_prefix('=')).unwrap_or("")
+    }
+
+    /// Answers for a world where nobody has anything.
+    fn empty(path: &str) -> Option<Reply> {
+        Some(if path.starts_with("/accounts.spotify.com/") {
+            mock::ok(TOKEN)
+        } else if path.starts_with("/api.spotify.com/v1/search") {
+            mock::ok(r#"{"tracks":{"items":[]},"artists":{"items":[]}}"#)
+        } else if path.starts_with("/itunes.apple.com/") {
+            mock::ok(r#"{"resultCount":0,"results":[]}"#)
+        } else if path.starts_with("/api.deezer.com/search") {
+            mock::ok(r#"{"data":[]}"#)
+        } else if path.starts_with("/musicbrainz.org/ws/2/artist") {
+            mock::ok(r#"{"artists":[]}"#)
+        } else {
+            return None;
+        })
+    }
+
+    fn query<'a>(album: &'a str, title: &'a str) -> Query<'a> {
+        Query { artist: "Nobody", album_artist: "Nobody", album, title, duration: None }
+    }
+
+    #[test]
+    fn name_lookup_asks_spotify_last_and_once_per_album() {
+        let server = MockServer::start(|p| empty(p).unwrap_or_else(mock::not_found));
+        let (mut f, dir) = mock_fetcher(&server, "per-album");
+        let searches = || server.count("/api.spotify.com/v1/search");
+
+        assert!(matches!(f.lookup_by_name(&query("No Such Album", "One"), false), Outcome::NotFound { .. }));
+        let reqs = server.requests();
+        let first_spotify = reqs.iter().position(|r| r.starts_with("/api.spotify.com")).expect("Spotify not asked");
+        for host in ["/itunes.apple.com/", "/api.deezer.com/"] {
+            assert!(reqs[..first_spotify].iter().any(|r| r.starts_with(host)), "{host} should come before Spotify");
+        }
+        let per_track = searches();
+        assert!(per_track > 0);
+
+        // Other tracks of the album don't search Spotify again, even with
+        // --refresh-lookup, but still try iTunes and Deezer.
+        let itunes = server.count("/itunes.apple.com/");
+        f.lookup_by_name(&query("No Such Album", "Two"), false);
+        f.lookup_by_name(&query("No Such Album", "Three"), true);
+        assert_eq!(searches(), per_track);
+        assert!(server.count("/itunes.apple.com/") > itunes);
+
+        // Another album does.
+        f.lookup_by_name(&query("Another Album", "One"), false);
+        assert_eq!(searches(), 2 * per_track);
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn name_lookup_skips_spotify_when_itunes_matches() {
+        let server = MockServer::start(|p| {
+            if p.starts_with("/itunes.apple.com/search") {
+                mock::ok(
+                    r#"{"resultCount":1,"results":[{"collectionId":7,"artistName":"Nobody",
+                        "collectionName":"Real Album","artworkUrl100":"https://img.example/a/100x100bb.jpg"}]}"#,
+                )
+            } else if p.starts_with("/itunes.apple.com/lookup") {
+                mock::ok(
+                    r#"{"resultCount":2,"results":[
+                        {"wrapperType":"collection","collectionName":"Real Album","artistName":"Nobody"},
+                        {"wrapperType":"track","trackNumber":1,"trackName":"One","discNumber":1,"trackCount":1}]}"#,
+                )
+            } else {
+                empty(p).unwrap_or_else(mock::not_found)
+            }
+        });
+        let (mut f, dir) = mock_fetcher(&server, "itunes-first");
+        let Outcome::Found { album, .. } = f.lookup_by_name(&query("Real Album", "One"), false) else {
+            panic!("not found: {:?}", server.requests());
+        };
+        assert!(album.name_only);
+        assert_eq!(server.count("/api.spotify.com"), 0);
+        assert_eq!(server.count("/accounts.spotify.com"), 0, "no Spotify login either");
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn spotify_quota_exceeded_stops_spotify_and_is_remembered() {
+        let server = MockServer::start(|p| {
+            if p.starts_with("/api.spotify.com/") {
+                (
+                    429,
+                    vec![("Retry-After".into(), "81183".into())],
+                    r#"{"error":{"status":429,"message":"Too many requests","reason":"QUOTA_EXCEEDED"}}"#.into(),
+                )
+            } else {
+                empty(p).unwrap_or_else(mock::not_found)
+            }
+        });
+        let (mut f, dir) = mock_fetcher(&server, "quota");
+        let Outcome::NotFound { reason } = f.lookup_by_name(&query("No Such Album", "One"), false) else {
+            panic!("found");
+        };
+        assert!(reason.contains("quota exceeded"), "{reason}");
+        assert_eq!(server.count("/api.spotify.com"), 1, "no retry after a long 429");
+        assert!(f.spotify_blocked_until().is_some_and(|t| t >= now() + 81_000));
+        assert_eq!(f.spotify_block_reason(), Some("QUOTA_EXCEEDED"));
+
+        // Later lookups, and later runs, leave Spotify alone.
+        f.lookup_by_name(&query("Another Album", "One"), false);
+        let mut later = Fetcher::new(Cache::new(dir.clone()), false, Some(Credentials::default()));
+        later.redirect_to(&server.base);
+        assert_eq!(later.spotify_block_reason(), Some("QUOTA_EXCEEDED"));
+        later.lookup_by_name(&query("Third Album", "One"), false);
+        assert_eq!(server.count("/api.spotify.com"), 1);
+
+        // A miss that ran into the limit isn't remembered as a Spotify miss.
+        let skipped = std::fs::read_dir(dir.join("lookups")).unwrap().flatten().any(|e| {
+            let n = e.file_name().to_string_lossy().into_owned();
+            n.starts_with("spotify-name-")
+        });
+        assert!(!skipped);
+
+        let log = std::fs::read_to_string(dir.join(spotify::REQUEST_LOG)).unwrap();
+        let last: Value = serde_json::from_str(log.lines().last().unwrap()).unwrap();
+        assert_eq!((last["status"].as_u64(), last["retryAfter"].as_u64()), (Some(429), Some(81183)));
+        assert_eq!(last["reason"], "QUOTA_EXCEEDED");
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn artist_lists_are_split_on_musicbrainz_before_spotify() {
+        let mb = ["Neko Hacker", "Rika", "Ferst"];
+        let server = MockServer::start(move |p| {
+            if p.starts_with("/musicbrainz.org/ws/2/artist") {
+                // query = artist:"X" OR alias:"X"
+                let name = param(p, "query").split('"').nth(1).unwrap_or("");
+                let hits = if mb.contains(&name) { format!(r#"[{{"name":"{name}"}}]"#) } else { "[]".into() };
+                mock::ok(format!(r#"{{"artists":{hits}}}"#))
+            } else if p.starts_with("/api.spotify.com/v1/search") && param(p, "q") == "Nila" {
+                mock::ok(r#"{"artists":{"items":[{"name":"Nila"}]}}"#)
+            } else {
+                empty(p).unwrap_or_else(mock::not_found)
+            }
+        });
+        let (mut f, dir) = mock_fetcher(&server, "artists");
+
+        // MusicBrainz knows both: Spotify isn't asked.
+        assert_eq!(f.split_artist_list("Neko Hacker, Rika").unwrap(), ["Neko Hacker", "Rika"]);
+        assert_eq!(server.count("/api.spotify.com"), 0);
+
+        // MusicBrainz lacks Nila: Spotify fills in, but isn't asked about
+        // names MusicBrainz already confirmed.
+        assert_eq!(f.split_artist_list("Ferst, Nila").unwrap(), ["Ferst", "Nila"]);
+        let asked: Vec<String> = server
+            .requests()
+            .iter()
+            .filter(|r| r.starts_with("/api.spotify.com/v1/search"))
+            .map(|r| param(r, "q").to_string())
+            .collect();
+        assert!(asked.iter().all(|q| q == "Ferst, Nila" || q == "Nila"), "{asked:?}");
+        assert!(asked.contains(&"Nila".to_string()));
+
+        // Everything's cached now.
+        let before = server.requests().len();
+        assert_eq!(f.split_artist_list("Ferst, Nila").unwrap(), ["Ferst", "Nila"]);
+        assert_eq!(server.requests().len(), before);
+        std::fs::remove_dir_all(&dir).unwrap();
     }
 
     #[test]

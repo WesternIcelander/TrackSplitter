@@ -22,6 +22,8 @@ mod artwork;
 mod cache;
 mod lookup;
 mod m4a;
+#[cfg(test)]
+mod mock;
 mod repair;
 mod silence;
 mod spotify;

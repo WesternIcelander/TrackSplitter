@@ -205,12 +205,13 @@ matched by name instead, in this order:
 1. the album identified for another track with the same artist and album name
    in the same recording
 2. an album in the cache found under the same artist and album name
-3. Spotify, if set up (see below): title, an artist and album name must match
-   exactly
-4. iTunes, then Deezer: the album name and artist must match exactly, the
+3. iTunes, then Deezer: the album name and artist must match exactly, the
    track must be on the album, and the recording can't be more than 10 seconds
    longer than the track. With no cover to compare, these albums are marked
    "by names only" and flagged every time they're used.
+4. Spotify, if set up (see below): title, an artist and album name must match
+   exactly. Spotify comes last because of its small daily quota, and an album
+   it has nothing for isn't searched again for the album's other tracks.
 
 "Exactly" ignores case and punctuation. Track titles also treat "Pt." and
 "Part" as the same word, and a track is found in an album's track list even
@@ -223,8 +224,8 @@ With Spotify app credentials (see [Cache](#cache)), Spotify is searched too:
 - for a track with artwork that iTunes, Deezer and MusicBrainz couldn't
   identify, for example because the player reported translated names. The
   album is accepted only if its cover matches the recorded artwork.
-- for a track recorded without artwork that can't be matched by name to
-  another track. The title, an artist and the album name must all match
+- for a track recorded without artwork that iTunes and Deezer can't match by
+  name either. The title, an artist and the album name must all match
   exactly.
 
 Spotify returns names in the requested language ("Sharou" in English,
@@ -236,18 +237,24 @@ Spotify covers are at most 640×640, so a larger matching cover is looked for on
 iTunes (by name) and Deezer (by ISRC). Spotify doesn't provide genres or
 labels to apps like this one, and gives an ISRC only for the matched track.
 
-Spotify limits how many requests an app can make in a rolling 30-second
-window, and the limit is low for apps in its free development mode.
-TrackSplitter waits at least 1 second between Spotify requests
+Spotify limits apps in its free development mode in two ways: a short-term
+rate limit, and a daily quota shared by all of a developer's apps. In
+practice the quota is the one that matters. It's undocumented, but came to
+roughly 740 requests in 24 hours, counted from the first request of the
+window. TrackSplitter waits at least 1 second between Spotify requests
 (`--spotify-interval <MS>` changes this) and honours short waits Spotify asks
 for. The time of the last request is kept in the cache, so the spacing also
 holds across runs, and between TrackSplitter processes running at the same
-time with the same cache: they take turns. At that pace a whole library of a few thousand tracks needs an hour or
-two of Spotify lookups, which suits an overnight run. If Spotify asks for a longer pause, which can
-be many hours after a large run such as repairing a whole library with an
-empty cache, Spotify is skipped until then, in that run and later ones, and
-the summary says when it's available again. Everything else still runs, and
-what couldn't be found without Spotify is searched again on the next run.
+time with the same cache: they take turns.
+
+To make the quota last, Spotify is asked last, artist names are checked on
+MusicBrainz first, and an album Spotify has nothing for isn't searched again
+for its other tracks. A whole library can still take several days of
+Spotify lookups. Once the quota is used up, Spotify answers with a long
+pause (`QUOTA_EXCEEDED`). Spotify is then skipped until that pause ends, in
+that run and later ones, and the summary says when it's available again.
+Everything else still runs, and what couldn't be found without Spotify is
+searched again on the next run.
 
 ### ISRCs
 

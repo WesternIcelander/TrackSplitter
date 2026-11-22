@@ -45,24 +45,34 @@ paths in the JSON are read relative to the JSON file.
 | `--no-dropout-check` | Don't check finished tracks for dropouts (see [Dropouts](#dropouts)) |
 | `--ffmpeg <PATH>` | ffmpeg executable to use |
 
-## Repairing existing files
+## Metadata of existing files
 
-`tracksplitter repair` fills in missing metadata of existing .m4a, .mp3 and
+`tracksplitter metadata` fills in missing metadata of existing .m4a, .mp3 and
 .flac files, whether or not TrackSplitter made them. Use it after a round
 trip through iTunes Match drops tags, or to complete a library before moving
-it to another music player.
+it to another music player. It can also just look a track up, without any
+files. (`tracksplitter repair`, its old name, still works.)
 
 ```
-tracksplitter repair <files or folders...> -o <output folder>
-tracksplitter repair <files or folders...> --in-place
+tracksplitter metadata <files or folders...> -o <output folder>
+tracksplitter metadata <files or folders...> --in-place
+tracksplitter metadata <files or folders...> --json
+tracksplitter metadata --artist <artist> --album <album> --title <title>
 ```
 
-- `-o <folder>` writes repaired copies, keeping the folder structure.
-  `--in-place` edits the files themselves. One of the two is required.
+- `-o <folder>` writes updated copies, keeping the folder structure.
+  `--in-place` edits the files themselves. With files, one of the two is
+  required unless `--json` is given; `--json` alone changes no files.
 - Only missing values are added. `--overwrite-tags` also replaces values the
   files already have (except album artist), and replaces the cover if the new
   one is larger. Title, artist and album are never changed, except for the
-  artist spacing described under [Tags](#tags).
+  artist spacing described under [Tags](#tags), or when given on the
+  command line.
+- `--title`, `--artist`, `--album` and `--album-artist` give a track's tags.
+  With files, they replace each file's own, both for identifying the album
+  and in what is written. Without files, the track is looked up and its
+  metadata printed as JSON.
+- `--json` prints each file's metadata as JSON (see [JSON output](#json-output)).
 - `-n` shows what would change without writing anything.
 - `--no-lookup` uses only what's already in the cache, without going online.
 - Each file's audio is decoded with ffmpeg to check it isn't damaged or
@@ -80,8 +90,8 @@ TrackSplitter doesn't know about, such as Apple's IDs, are kept.
 
 ### Purchase info
 
-Files bought from the iTunes Store can identify the buyer. Repair removes this
-from .m4a files by default (`--keep-purchase-info` keeps it):
+Files bought from the iTunes Store can identify the buyer. `metadata` removes
+this from .m4a files by default (`--keep-purchase-info` keeps it):
 
 - the `apID` (Apple ID email) and `ownr` (account name) tags
 - the purchase-info box in the audio track (`pinf`, or `sinf` in older iTunes
@@ -94,14 +104,73 @@ from .m4a files by default (`--keep-purchase-info` keeps it):
 
 Apple's catalog IDs (`cnID`, `plID`, `atID`) and the purchase date are kept.
 
+### JSON output
+
+With `--json`, or when looking up a track given on the command line, stdout
+holds a single JSON document; progress and the summary go to stderr instead.
+
+```json
+{
+  "tracks": [
+    {
+      "path": "Music/K'naan/Troubadour/07 Wavin' Flag.m4a",
+      "tags": {
+        "title": "Wavin' Flag",
+        "artist": "K'naan",
+        "album": "Troubadour",
+        "albumArtist": "K'naan",
+        "track": 7,
+        "trackTotal": 17,
+        "date": "2010-01-01",
+        "genre": "Hip-Hop/Rap",
+        "copyright": "℗ 2010 Interscope Records"
+      },
+      "artwork": "/Users/me/.cache/tracksplitter/artwork/itunes-1443296809.jpg",
+      "album": {
+        "source": "iTunes",
+        "id": "1443296809",
+        "url": "https://music.apple.com/us/album/troubadour/1443296809",
+        "artist": "K'naan",
+        "title": "Troubadour",
+        "matchedBy": "name",
+        "namesOnly": false
+      },
+      "changes": ["album artist", "track 7/17", "date", "genre", "copyright"],
+      "written": true
+    }
+  ],
+  "notices": []
+}
+```
+
+- `tracks` has one entry per file, in order, or a single entry for a track
+  given on the command line.
+- `path` is the file read, and `output` where its copy went with `-o`. Both
+  are left out for a track given on the command line.
+- `tags` holds every tag the file has once updated (or would have, without
+  `-o` or `--in-place`). Tags with no value are left out. The other keys are
+  `artists` (a list, the `ARTISTS` tag), `disc`, `discTotal`, `isrc`,
+  `label` and `barcode`.
+- `artwork` is the album's cover in the cache, left out when the album isn't
+  identified, it has no cover, or with `--no-artwork`. It belongs to the
+  cache: read or copy it, but don't move or change it.
+- `album` is the album the track was identified as, left out when it wasn't.
+  `matchedBy` is `artwork`, `appleId` or `name`. `namesOnly` means it was
+  matched by name with no cover to compare, so it's worth checking.
+- `changes` lists what was (or would be) changed, and `written` says whether
+  the file was written. `warnings` lists anything worth checking, such as an
+  album that wasn't identified, and `error` why a file failed.
+- `notices` holds messages about the whole run, such as Spotify rate limiting.
+
 ## Exit codes
 
 TrackSplitter never asks for input, so it can run unattended. Progress and
-the summary go to stdout; warnings and errors go to stderr.
+the summary go to stdout (stderr with [JSON output](#json-output)); warnings
+and errors go to stderr.
 
 | Code | Meaning |
 |---|---|
-| 0 | Success. Includes dry runs, files skipped because they already exist, albums that couldn't be identified, and anything else listed under "Check these tracks" or "Notices" in the summary. `--help` and `--version` also exit with 0. |
+| 0 | Success. Includes dry runs, files skipped because they already exist, albums that couldn't be identified (except for a track given on the command line), and anything else listed under "Check these tracks" or "Notices" in the summary. `--help` and `--version` also exit with 0. |
 | 1 | Something failed. The other tracks or files are still processed, and the summary lists what failed. |
 | 2 | Invalid command line: an unknown option, a bad value, or a missing argument. Nothing is processed. |
 
@@ -112,11 +181,15 @@ Exit code 1 when splitting:
 - ffmpeg can't be started
 - ffmpeg fails for a track, or a track has missing or invalid start/end times
 
-Exit code 1 when repairing:
+Exit code 1 with `metadata`:
 
 - a path doesn't exist, or a file given directly isn't .m4a, .mp3 or .flac
 - no audio files are found
 - a file's tags can't be read or written, or a copy can't be made
+- neither files nor `--title`, `--artist`, `--album` or `--album-artist` are
+  given, or files are given without `-o`, `--in-place` or `--json`
+- a track given on the command line isn't identified, unless `--no-lookup`
+  was used (the JSON is still printed)
 
 If the process is stopped from outside, the usual codes apply, for example
 130 after Ctrl-C.
@@ -149,7 +222,7 @@ the file's own artist list:
   every artist a search returns. A miss is checked again after 30 days, or
   on Spotify once Spotify is available.
 
-Repair adds the tag to files without one; `--overwrite-tags` replaces it.
+`metadata` adds the tag to files without one; `--overwrite-tags` replaces it.
 
 TrackSplitter also identifies each album online and adds what it finds:
 

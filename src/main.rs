@@ -4,11 +4,16 @@
 
 /// Like println!/eprintln!, but a failed write is ignored. If whatever reads
 /// the output stops early (e.g. `| head`), the run still finishes its work
-/// instead of stopping partway through a file.
+/// instead of stopping partway through a file. With JSON output on, `out!`
+/// writes to stderr, keeping stdout for the JSON.
 macro_rules! out {
     ($($t:tt)*) => {{
         use std::io::Write as _;
-        let _ = writeln!(std::io::stdout(), $($t)*);
+        if $crate::json_output() {
+            let _ = writeln!(std::io::stderr(), $($t)*);
+        } else {
+            let _ = writeln!(std::io::stdout(), $($t)*);
+        }
     }};
 }
 macro_rules! err {
@@ -24,7 +29,7 @@ mod lookup;
 mod m4a;
 #[cfg(test)]
 mod mock;
-mod repair;
+mod metadata;
 mod silence;
 mod spotify;
 
@@ -111,8 +116,10 @@ struct Cli {
 #[derive(clap::Subcommand, Debug)]
 enum Cmd {
     /// Fill in missing metadata (track numbers, release date, cover, ...) of
-    /// existing audio files, whether or not TrackSplitter made them
-    Repair(repair::RepairArgs),
+    /// existing audio files, whether or not TrackSplitter made them, or look
+    /// up the metadata of a track given by --title, --artist and --album
+    #[command(alias = "repair")]
+    Metadata(metadata::MetadataArgs),
 }
 
 #[derive(clap::Args, Debug)]
@@ -150,7 +157,7 @@ struct SplitArgs {
     common: Common,
 }
 
-/// Options shared by splitting and repair.
+/// Options shared by splitting and the metadata command.
 #[derive(clap::Args, Debug)]
 struct Common {
     /// Don't embed artwork
@@ -163,7 +170,7 @@ struct Common {
     artwork_max_size: u32,
 
     /// Don't look up albums online. When splitting, album lookup is skipped
-    /// entirely; repair still uses what's in the cache. By default each album
+    /// entirely; the metadata command still uses what's in the cache. By default each album
     /// is identified (iTunes, Deezer, MusicBrainz, Spotify) using its artwork,
     /// to add track/disc numbers, release date, genre, etc. and the full-size
     /// cover. Results are cached and shared between runs.
@@ -246,10 +253,21 @@ fn summary_lines(
 
 /// Exit codes: 0 on success, 1 if anything failed, 2 for invalid arguments
 /// (clap's standard). See "Exit codes" in the README.
+static JSON_OUTPUT: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+/// Whether stdout is reserved for JSON output.
+pub(crate) fn json_output() -> bool {
+    JSON_OUTPUT.load(std::sync::atomic::Ordering::Relaxed)
+}
+
+pub(crate) fn set_json_output(on: bool) {
+    JSON_OUTPUT.store(on, std::sync::atomic::Ordering::Relaxed);
+}
+
 fn main() -> ExitCode {
     let cli = Cli::parse();
     let result = match cli.command {
-        Some(Cmd::Repair(args)) => repair::run(args),
+        Some(Cmd::Metadata(args)) => metadata::run(args),
         None => run(cli.split),
     };
     match result {
@@ -517,7 +535,7 @@ fn run(cli: SplitArgs) -> Result<(), String> {
             }
         }
         if !artists.is_empty() {
-            if let Err(e) = repair::write_artists(&out_path, &artists) {
+            if let Err(e) = metadata::write_artists(&out_path, &artists) {
                 err!("[{num}] warning: {e}");
                 attention.push(format!("{e}; ARTISTS not saved"));
             }
@@ -671,7 +689,7 @@ struct Resolved {
 enum Matched {
     /// By the entry's recorded artwork.
     Artwork,
-    /// By Apple's album ID in the file (repair mode).
+    /// By Apple's album ID in the file (metadata command).
     AppleId,
     /// By name, to the album of another entry in this recording.
     SameRecording,

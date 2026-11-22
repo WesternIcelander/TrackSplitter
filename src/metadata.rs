@@ -1,4 +1,5 @@
-//! Repair mode: fill in missing metadata of existing audio files.
+//! The metadata command: look up and fill in missing metadata of existing
+//! audio files, or look up tags given on the command line.
 //!
 //! Each file's album is identified from, in order: the cache (by embedded
 //! cover, then by name), Apple's IDs (the `plID` album ID in iTunes Store
@@ -32,19 +33,42 @@ use std::path::{Path, PathBuf};
 use std::rc::Rc;
 
 #[derive(clap::Args, Debug)]
-#[group(id = "destination", required = true, multiple = false, args = ["output", "in_place"])]
-pub struct RepairArgs {
-    /// Audio files, or folders to search for .m4a, .mp3 and .flac files
-    #[arg(required = true)]
+#[group(id = "destination", multiple = false, args = ["output", "in_place"])]
+pub struct MetadataArgs {
+    /// Audio files, or folders to search for .m4a, .mp3 and .flac files.
+    /// Without any, the track given by --title, --artist and --album is looked
+    /// up and its metadata printed as JSON.
     paths: Vec<PathBuf>,
 
-    /// Write repaired copies to this folder; folders keep their structure
+    /// Write updated copies to this folder; folders keep their structure
     #[arg(short, long)]
     output: Option<PathBuf>,
 
     /// Edit the files themselves instead of writing copies
     #[arg(long)]
     in_place: bool,
+
+    /// Print each file's metadata as JSON on stdout (other output goes to
+    /// stderr). Without --output or --in-place, no files are changed.
+    #[arg(long)]
+    json: bool,
+
+    /// The track's title. With files, it replaces each file's own title, for
+    /// the lookup and in what is written.
+    #[arg(long)]
+    title: Option<String>,
+
+    /// The track's artist, like --title
+    #[arg(long)]
+    artist: Option<String>,
+
+    /// The track's album, like --title
+    #[arg(long)]
+    album: Option<String>,
+
+    /// The album's artist, like --title
+    #[arg(long)]
+    album_artist: Option<String>,
 
     /// Also replace values the files already have. A cover is only replaced
     /// by a larger one.
@@ -77,9 +101,11 @@ const EXTENSIONS: [&str; 5] = ["m4a", "m4b", "mp4", "mp3", "flac"];
 /// .m4a tags holding the purchaser's Apple ID email (apID) and name (ownr).
 const PURCHASE_TAGS: [&str; 2] = ["apID", "ownr"];
 
-/// Text tags repair can fill in, by the key `build_tags` uses.
+/// Text tags the metadata command can fill in, by the key `build_tags` uses.
 fn item_key(key: &str) -> Option<ItemKey> {
     Some(match key {
+        "title" => ItemKey::TrackTitle,
+        "album" => ItemKey::AlbumTitle,
         "artist" => ItemKey::TrackArtist,
         "album_artist" => ItemKey::AlbumArtist,
         "isrc" => ItemKey::Isrc,
@@ -147,7 +173,56 @@ impl Change {
     }
 }
 
-pub fn run(args: RepairArgs) -> Result<(), String> {
+impl MetadataArgs {
+    /// The tags given on the command line, by the key `build_tags` uses.
+    fn known_tags(&self) -> Vec<(&'static str, String)> {
+        [
+            ("title", &self.title),
+            ("artist", &self.artist),
+            ("album", &self.album),
+            ("album_artist", &self.album_artist),
+        ]
+        .into_iter()
+        .filter_map(|(k, v)| Some((k, v.as_deref()?.trim().to_string())))
+        .filter(|(_, v)| !v.is_empty())
+        .collect()
+    }
+}
+
+/// The fetcher for lookups; without online lookup, one that only reads the
+/// cache.
+fn open_fetcher(common: &Common, report: &mut Report) -> Option<Fetcher> {
+    match make_fetcher(common, report) {
+        Some(f) => Some(f),
+        None if common.no_lookup => common
+            .cache_dir
+            .clone()
+            .or_else(Cache::default_dir)
+            .map(|d| Fetcher::new(Cache::new(d), common.verbose, None)),
+        None => None,
+    }
+}
+
+pub fn run(args: MetadataArgs) -> Result<(), String> {
+    let known = args.known_tags();
+    let writing = args.output.is_some() || args.in_place;
+    if args.paths.is_empty() {
+        if known.is_empty() {
+            return Err("give audio files or folders, or a track's --title, --artist and --album to look up".into());
+        }
+        if writing {
+            return Err("--output and --in-place need audio files or folders".into());
+        }
+        crate::set_json_output(true);
+        return look_up_known(&args, &known);
+    }
+    if !writing && !args.json {
+        return Err("give --output or --in-place, or --json to print metadata without changing files".into());
+    }
+    crate::set_json_output(args.json);
+    // With --json alone, files are only read.
+    let no_writes = args.common.dry_run || !writing;
+
     let common = &args.common;
     let mut report = Report::default();
     let files = collect_files(&args.paths, args.output.as_deref())?;
@@ -157,13 +232,8 @@ pub fn run(args: RepairArgs) -> Result<(), String> {
 
     // Without online lookup (or in a dry run), the cache is still used.
     let offline = common.no_lookup || common.dry_run;
-    let mut fetcher = match make_fetcher(common, &mut report) {
-        Some(f) => Some(f),
-        None if common.no_lookup => common.cache_dir.clone().or_else(Cache::default_dir).map(|d| {
-            Fetcher::new(Cache::new(d), common.verbose, None)
-        }),
-        None => None,
-    };
+    let mut fetcher = open_fetcher(common, &mut report);
+    let mut records: Vec<TrackJson> = Vec::new();
     let cache_dir = common.cache_dir.clone().or_else(Cache::default_dir);
     let mut scaler = Scaler::new(
         &cache_dir.unwrap_or_else(|| std::env::temp_dir().join("tracksplitter")),
@@ -180,13 +250,15 @@ pub fn run(args: RepairArgs) -> Result<(), String> {
         let label = src.display().to_string();
         let ext = extension(src);
 
-        let info = match read_info(src, &ext) {
+        let mut info = match read_info(src, &ext) {
             Ok(info) => info,
             Err(e) => {
+                records.push(TrackJson { path: Some(label.clone()), error: Some(e.clone()), ..TrackJson::default() });
                 report.fail(num, &label, e);
                 continue;
             }
         };
+        let original = apply_known(&mut info, &known);
 
         let mut attention = Vec::new();
 
@@ -239,19 +311,10 @@ pub fn run(args: RepairArgs) -> Result<(), String> {
             ));
         }
 
-        let entry = Entry {
-            start: None,
-            end: None,
-            start_seconds: None,
-            end_seconds: None,
-            title: info.title.clone(),
-            artist: info.artist.clone(),
-            album: info.album.clone(),
-            album_artist: info.album_artist.clone(),
-            artwork: None,
-        };
+        let entry = entry_for(&info);
         let artists = crate::artists_for(fetcher.as_mut(), &info.artist, track, !offline);
-        let changes = plan(&info, &build_tags(&entry, album, track), &artists, args.overwrite_tags);
+        let mut changes = plan(&info, &build_tags(&entry, album, track), &artists, args.overwrite_tags);
+        force_known(&mut changes, &known, &original);
 
         // Cover: add one if the file has none; with --overwrite-tags, replace
         // it with a larger one.
@@ -322,7 +385,7 @@ pub fn run(args: RepairArgs) -> Result<(), String> {
             what.push(format!("removed {}", removed.join(", ")));
         }
         let copying = src != dest;
-        let verb = if common.dry_run { "would change:" } else { "changed:" };
+        let verb = if no_writes { "would change:" } else { "changed:" };
         let shown = if copying { format!("{} -> {}", src.display(), dest.display()) } else { label.clone() };
         if what.is_empty() {
             out!("[{num}] {shown}: nothing to add");
@@ -332,8 +395,19 @@ pub fn run(args: RepairArgs) -> Result<(), String> {
         for a in &attention {
             out!("      {a}");
         }
+        records.push(TrackJson {
+            path: Some(label.clone()),
+            output: copying.then(|| dest.display().to_string()),
+            tags: Some(final_tags(&info, &changes)),
+            artwork: artwork_json(common, fetcher.as_ref(), album),
+            album: album.zip(matched).map(|(a, m)| AlbumJson::new(a, m)),
+            changes: what.clone(),
+            written: Some(false),
+            warnings: attention.clone(),
+            error: None,
+        });
 
-        if common.dry_run {
+        if no_writes {
             if what.is_empty() {
                 report.unchanged += 1;
             } else {
@@ -346,17 +420,22 @@ pub fn run(args: RepairArgs) -> Result<(), String> {
         if copying {
             if dest.exists() && !common.overwrite {
                 out!("[{num}] {} exists, skipping (use -y to overwrite)", dest.display());
+                set_error(&mut records, format!("{} exists (use -y to overwrite)", dest.display()));
                 report.existing += 1;
                 continue;
             }
             if let Some(dir) = dest.parent() {
                 if let Err(e) = std::fs::create_dir_all(dir) {
-                    report.fail(num, &label, format!("cannot create {}: {e}", dir.display()));
+                    let e = format!("cannot create {}: {e}", dir.display());
+                    set_error(&mut records, e.clone());
+                    report.fail(num, &label, e);
                     continue;
                 }
             }
             if let Err(e) = std::fs::copy(src, dest) {
-                report.fail(num, &label, format!("cannot copy to {}: {e}", dest.display()));
+                let e = format!("cannot copy to {}: {e}", dest.display());
+                set_error(&mut records, e.clone());
+                report.fail(num, &label, e);
                 continue;
             }
         }
@@ -369,7 +448,9 @@ pub fn run(args: RepairArgs) -> Result<(), String> {
                 match std::fs::read(&path) {
                     Ok(b) => Some(b),
                     Err(e) => {
-                        report.fail(num, &label, format!("cannot read {}: {e}", path.display()));
+                        let e = format!("cannot read {}: {e}", path.display());
+                        set_error(&mut records, e.clone());
+                        report.fail(num, &label, e);
                         continue;
                     }
                 }
@@ -386,10 +467,17 @@ pub fn run(args: RepairArgs) -> Result<(), String> {
                 result = crate::m4a::find_purchase_sinf(dest).and_then(|b| crate::m4a::blank_boxes(dest, &b));
             }
             if let Err(e) = result {
+                set_error(&mut records, e.clone());
                 report.fail(num, &label, e);
                 continue;
             }
             report.written += 1;
+            if let Some(r) = records.last_mut() {
+                r.written = Some(true);
+            }
+        }
+        if let Some(r) = records.last_mut() {
+            r.warnings = attention.clone();
         }
         report.attend(num, &label, attention);
     }
@@ -397,9 +485,12 @@ pub fn run(args: RepairArgs) -> Result<(), String> {
     crate::spotify_notice(fetcher.as_ref(), &mut report);
     report.print_as(
         "file(s)",
-        if common.dry_run { "would be changed" } else { "repaired" },
+        if no_writes { "would be changed" } else { "updated" },
         "had nothing to add",
     );
+    if args.json {
+        print_json(&records, &report.notices);
+    }
     if report.failed.is_empty() {
         Ok(())
     } else {
@@ -548,6 +639,279 @@ impl Identifier {
     }
 }
 
+/// Look up the track given by --title, --artist, --album and --album-artist,
+/// and print its metadata as JSON. An error when the album isn't identified,
+/// unless only the cache was to be used (--no-lookup).
+fn look_up_known(args: &MetadataArgs, known: &[(&'static str, String)]) -> Result<(), String> {
+    let (record, notices) = known_record(args, known);
+    let found = record.album.is_some();
+    print_json(&[record], &notices);
+    if found || args.common.no_lookup {
+        Ok(())
+    } else {
+        Err("the track's album wasn't identified".into())
+    }
+}
+
+/// The metadata of the track given on the command line, and any notices.
+fn known_record(args: &MetadataArgs, known: &[(&'static str, String)]) -> (TrackJson, Vec<String>) {
+    let common = &args.common;
+    let mut report = Report::default();
+    let offline = common.no_lookup || common.dry_run;
+    let mut fetcher = open_fetcher(common, &mut report);
+    let mut info = FileInfo::default();
+    apply_known(&mut info, known);
+
+    let mut warnings = Vec::new();
+    let resolved = fetcher
+        .as_mut()
+        .map(|f| Identifier::default().identify(f, &info, offline, common.refresh_lookup));
+    let (album, matched) = match &resolved {
+        Some(Ok((a, m))) => (Some(a.as_ref()), Some(m)),
+        Some(Err(reason)) => {
+            warnings.push(format!("album not identified ({reason})"));
+            (None, None)
+        }
+        None => (None, None),
+    };
+    if let (Some(a), Some(m)) = (album, matched) {
+        if let Some(how) = m.describe(a) {
+            warnings.push(how);
+        }
+    }
+    let track = album.and_then(|a| a.find_track(&info.title, None));
+    if let (Some(a), None, false) = (album, track, info.title.is_empty()) {
+        warnings.push(format!("not found in the track list of {} - {} ({})", a.artist, a.title, a.source));
+    }
+    let artists = crate::artists_for(fetcher.as_mut(), &info.artist, track, !offline);
+    let changes = plan(&info, &build_tags(&entry_for(&info), album, track), &artists, false);
+    let record = TrackJson {
+        tags: Some(final_tags(&info, &changes)),
+        artwork: artwork_json(common, fetcher.as_ref(), album),
+        album: album.zip(matched).map(|(a, m)| AlbumJson::new(a, m)),
+        warnings,
+        ..TrackJson::default()
+    };
+    crate::spotify_notice(fetcher.as_ref(), &mut report);
+    (record, report.notices)
+}
+
+/// A file's names as a recording entry, for `build_tags`.
+fn entry_for(info: &FileInfo) -> Entry {
+    Entry {
+        start: None,
+        end: None,
+        start_seconds: None,
+        end_seconds: None,
+        title: info.title.clone(),
+        artist: info.artist.clone(),
+        album: info.album.clone(),
+        album_artist: info.album_artist.clone(),
+        artwork: None,
+    }
+}
+
+/// Replace the file's own title, artist, album and album artist with the ones
+/// given on the command line. Returns the file's own values of those, in the
+/// same order.
+fn apply_known(info: &mut FileInfo, known: &[(&'static str, String)]) -> Vec<String> {
+    let mut original = Vec::new();
+    for (k, v) in known {
+        let field = match *k {
+            "title" => &mut info.title,
+            "artist" => &mut info.artist,
+            "album" => &mut info.album,
+            _ => &mut info.album_artist,
+        };
+        original.push(std::mem::replace(field, v.clone()));
+        if *k == "album_artist" {
+            info.text.insert("album_artist", v.clone());
+        }
+    }
+    original
+}
+
+/// Write the tags given on the command line where the file's own differ,
+/// unless `plan` already changes them (spacing an artist list).
+fn force_known(changes: &mut Vec<Change>, known: &[(&'static str, String)], original: &[String]) {
+    for ((k, v), was) in known.iter().zip(original) {
+        let planned = changes.iter().any(|c| matches!(c, Change::Text(ck, _) if ck == k));
+        if !planned && v != was {
+            changes.push(Change::Text(k, v.clone()));
+        }
+    }
+}
+
+/// A track's metadata in the JSON output.
+#[derive(Debug, Default, serde::Serialize)]
+#[serde(rename_all = "camelCase")]
+struct TrackJson {
+    /// The file read; none for a track given on the command line.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    path: Option<String>,
+    /// Where the updated copy goes, with --output.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    output: Option<String>,
+    /// Every tag the file has (or would have) once updated.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    tags: Option<TagsJson>,
+    /// The album's cover in the cache. For reading or copying only: it's
+    /// TrackSplitter's, so don't move or change it.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    artwork: Option<String>,
+    /// The album the track was identified as.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    album: Option<AlbumJson>,
+    /// What was (or would be) changed.
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    changes: Vec<String>,
+    /// Whether the file (or its copy) was written; none for a track given on
+    /// the command line.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    written: Option<bool>,
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    warnings: Vec<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    error: Option<String>,
+}
+
+#[derive(Debug, Default, PartialEq, serde::Serialize)]
+#[serde(rename_all = "camelCase")]
+struct TagsJson {
+    #[serde(skip_serializing_if = "Option::is_none")]
+    title: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    artist: Option<String>,
+    /// Each of the track's artists (the ARTISTS tag).
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    artists: Vec<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    album: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    album_artist: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    track: Option<u32>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    track_total: Option<u32>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    disc: Option<u32>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    disc_total: Option<u32>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    isrc: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    date: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    genre: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    copyright: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    label: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    barcode: Option<String>,
+}
+
+#[derive(Debug, serde::Serialize)]
+#[serde(rename_all = "camelCase")]
+struct AlbumJson {
+    /// "iTunes", "Deezer", "MusicBrainz" or "Spotify".
+    source: String,
+    id: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    url: Option<String>,
+    artist: String,
+    title: String,
+    /// "artwork", "appleId" or "name".
+    matched_by: &'static str,
+    /// Identified by names alone, with no cover to compare; worth checking.
+    names_only: bool,
+}
+
+impl AlbumJson {
+    fn new(a: &AlbumInfo, m: &Matched) -> AlbumJson {
+        AlbumJson {
+            source: a.source.clone(),
+            id: a.id.clone(),
+            url: a.url.clone(),
+            artist: a.artist.clone(),
+            title: a.title.clone(),
+            matched_by: match m {
+                Matched::Artwork => "artwork",
+                Matched::AppleId => "appleId",
+                Matched::SameRecording | Matched::Cache | Matched::Online => "name",
+            },
+            names_only: a.name_only,
+        }
+    }
+}
+
+/// The file's tags once `changes` are applied.
+fn final_tags(info: &FileInfo, changes: &[Change]) -> TagsJson {
+    let mut text: HashMap<&str, String> = info.text.iter().map(|(k, v)| (*k, v.clone())).collect();
+    for (k, v) in [("title", &info.title), ("artist", &info.artist), ("album", &info.album)] {
+        if !v.is_empty() {
+            text.insert(k, v.clone());
+        }
+    }
+    let (mut track, mut disc, mut artists) = (info.track, info.disc, info.artists.clone());
+    for c in changes {
+        match c {
+            Change::Text(k, v) => {
+                text.insert(k, v.clone());
+            }
+            Change::Artists(names) => artists = names.clone(),
+            Change::Track(n, t) => track = (*n, *t),
+            Change::Disc(n, t) => disc = (*n, *t),
+        }
+    }
+    let mut get = |k: &str| text.remove(k);
+    TagsJson {
+        title: get("title"),
+        artist: get("artist"),
+        artists,
+        album: get("album"),
+        album_artist: get("album_artist"),
+        track: track.0,
+        track_total: track.1,
+        disc: disc.0,
+        disc_total: disc.1,
+        isrc: get("isrc"),
+        date: get("date"),
+        genre: get("genre"),
+        copyright: get("copyright"),
+        label: get("publisher"),
+        barcode: get("barcode"),
+    }
+}
+
+/// The album's cover in the cache, unless --no-artwork.
+fn artwork_json(common: &Common, fetcher: Option<&Fetcher>, album: Option<&AlbumInfo>) -> Option<String> {
+    if common.no_artwork {
+        return None;
+    }
+    let (a, f) = album.zip(fetcher)?;
+    f.cache().artwork_path(a).map(|p| p.display().to_string())
+}
+
+fn set_error(records: &mut [TrackJson], e: String) {
+    if let Some(r) = records.last_mut() {
+        r.error = Some(e);
+    }
+}
+
+fn print_json(tracks: &[TrackJson], notices: &[String]) {
+    use std::io::Write as _;
+    #[derive(serde::Serialize)]
+    struct Doc<'a> {
+        tracks: &'a [TrackJson],
+        notices: &'a [String],
+    }
+    let doc = Doc { tracks, notices };
+    let mut out = std::io::stdout().lock();
+    let _ = serde_json::to_writer_pretty(&mut out, &doc);
+    let _ = writeln!(out);
+}
+
 fn outcome_to_result(o: Outcome) -> Result<Rc<AlbumInfo>, String> {
     match o {
         Outcome::Found { album, .. } => Ok(Rc::new(*album)),
@@ -614,7 +978,7 @@ fn extension(p: &Path) -> String {
     p.extension().map(|e| e.to_string_lossy().to_lowercase()).unwrap_or_default()
 }
 
-/// The files to repair, each with where the result goes.
+/// The files to update, each with where the result goes.
 fn collect_files(paths: &[PathBuf], output: Option<&Path>) -> Result<Vec<(PathBuf, PathBuf)>, String> {
     let mut files = Vec::new();
     for p in paths {
@@ -982,6 +1346,181 @@ mod tests {
             .arg(out)
             .status()
             .is_ok_and(|s| s.success())
+    }
+
+    #[derive(clap::Parser)]
+    struct Parsed {
+        #[command(flatten)]
+        args: MetadataArgs,
+    }
+
+    fn args(a: &[&str]) -> MetadataArgs {
+        use clap::Parser as _;
+        Parsed::try_parse_from(std::iter::once("metadata").chain(a.iter().copied())).unwrap().args
+    }
+
+    fn temp_dir(name: &str) -> PathBuf {
+        let dir = std::env::temp_dir().join(format!("tracksplitter-{name}-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        dir
+    }
+
+    /// A cache holding one album, "Artist - Album", with the track "Song"
+    /// second of two, and a cover.
+    fn cache_with_album(dir: &Path) {
+        let cache = Cache::new(dir.to_path_buf());
+        let mut a = crate::lookup::empty_album();
+        a.key = "itunes-42".into();
+        a.source = "iTunes".into();
+        a.id = "42".into();
+        a.artist = "Artist".into();
+        a.title = "Album".into();
+        a.release_date = Some("2020-01-02".into());
+        a.genre = Some("Pop".into());
+        a.discs = vec![cache::DiscInfo { number: 1, track_count: 2 }];
+        for (n, t) in [(1, "Intro"), (2, "Song")] {
+            a.tracks.push(cache::TrackInfo {
+                disc: 1,
+                number: n,
+                title: t.into(),
+                artist: None,
+                artists: Vec::new(),
+                isrc: Some(format!("ISRC{n}")),
+                duration_ms: None,
+            });
+        }
+        let file = cache.save_artwork(&a.key, "jpg", b"not really a jpeg").unwrap();
+        a.artwork = Some(cache::ArtworkInfo { file, width: 1, height: 1 });
+        cache.save_album(&mut a).unwrap();
+    }
+
+    #[test]
+    fn known_tags_replace_the_files_own() {
+        let mut i = info(&[("album_artist", "Them")], (None, None));
+        i.title = "Old".into();
+        i.artist = "A, B".into();
+        i.album = "Album".into();
+        i.album_artist = "Them".into();
+        let known = vec![("title", "New".to_string()), ("artist", "A,B".to_string()), ("album_artist", "Us".to_string())];
+        let original = apply_known(&mut i, &known);
+        assert_eq!(original, ["Old", "A, B", "Them"]);
+        let mut c = plan(&i, &build_tags(&entry_for(&i), None, None), &[], false);
+        force_known(&mut c, &known, &original);
+        assert_eq!(
+            c,
+            vec![
+                Change::Text("artist", "A, B".into()),
+                Change::Text("title", "New".into()),
+                Change::Text("album_artist", "Us".into()),
+            ],
+            "the artist is spaced as usual, which leaves it as the file had it"
+        );
+        let tags = final_tags(&i, &c);
+        assert_eq!(
+            (tags.title.as_deref(), tags.artist.as_deref(), tags.album.as_deref(), tags.album_artist.as_deref()),
+            (Some("New"), Some("A, B"), Some("Album"), Some("Us"))
+        );
+    }
+
+    #[test]
+    fn final_tags_include_what_the_file_has_and_the_changes() {
+        let mut i = info(&[("genre", "Mine")], (Some(3), None));
+        i.title = "T".into();
+        i.artists = vec!["X".into()];
+        let c = vec![
+            Change::Track(Some(3), Some(9)),
+            Change::Text("publisher", "Label".into()),
+            Change::Artists(vec!["Y".into(), "Z".into()]),
+        ];
+        let tags = final_tags(&i, &c);
+        assert_eq!(
+            tags,
+            TagsJson {
+                title: Some("T".into()),
+                artists: vec!["Y".into(), "Z".into()],
+                track: Some(3),
+                track_total: Some(9),
+                genre: Some("Mine".into()),
+                label: Some("Label".into()),
+                ..TagsJson::default()
+            }
+        );
+    }
+
+    #[test]
+    fn looks_up_a_track_given_on_the_command_line() {
+        let dir = temp_dir("known");
+        cache_with_album(&dir);
+        let cache_dir = dir.to_str().unwrap();
+        let a = args(&["--no-lookup", "--cache-dir", cache_dir, "--artist", "Artist", "--album", "Album", "--title", "Song"]);
+        let (r, notices) = known_record(&a, &a.known_tags());
+        assert!(notices.is_empty(), "{notices:?}");
+        let tags = r.tags.unwrap();
+        assert_eq!((tags.track, tags.track_total, tags.isrc.as_deref()), (Some(2), Some(2), Some("ISRC2")));
+        assert_eq!((tags.date.as_deref(), tags.album_artist.as_deref()), (Some("2020-01-02"), Some("Artist")));
+        let album = r.album.unwrap();
+        assert_eq!((album.source.as_str(), album.id.as_str(), album.matched_by), ("iTunes", "42", "name"));
+        let art = PathBuf::from(r.artwork.unwrap());
+        assert!(art.starts_with(&dir) && art.is_file(), "{}", art.display());
+        assert!(r.path.is_none() && r.written.is_none());
+
+        let a = args(&["--no-lookup", "--cache-dir", cache_dir, "--artist", "Nobody", "--album", "Nothing", "--title", "Song"]);
+        let (r, _) = known_record(&a, &a.known_tags());
+        assert!(r.album.is_none() && r.artwork.is_none());
+        assert!(r.warnings[0].starts_with("album not identified"), "{:?}", r.warnings);
+        assert_eq!(r.tags.unwrap().title.as_deref(), Some("Song"));
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn a_track_not_identified_fails_unless_only_the_cache_was_used() {
+        let dir = temp_dir("exit");
+        cache_with_album(&dir);
+        let cache_dir = dir.to_str().unwrap();
+        // --dry-run stays offline without being --no-lookup.
+        let run_for = |artist: &str, how: &str| {
+            run(args(&[how, "--cache-dir", cache_dir, "--artist", artist, "--album", "Album", "--title", "Song"]))
+        };
+        assert!(run_for("Artist", "--dry-run").is_ok());
+        assert!(run_for("Nobody", "--dry-run").unwrap_err().contains("identified"));
+        assert!(run_for("Nobody", "--no-lookup").is_ok());
+        crate::set_json_output(false);
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn needs_files_or_tags_and_somewhere_to_write() {
+        let err = |a: &[&str]| run(args(a)).unwrap_err();
+        assert!(err(&[]).contains("--title"));
+        assert!(err(&["--title", " "]).contains("--title"), "an empty tag isn't a tag");
+        assert!(err(&["--title", "T", "--in-place"]).contains("need audio files"));
+        assert!(err(&["some.m4a"]).contains("--json"));
+    }
+
+    #[test]
+    fn json_alone_changes_no_files_and_known_tags_are_written() {
+        let dir = temp_dir("json");
+        let path = dir.join("a.m4a");
+        if !ffmpeg(&["-metadata", "title=Old", "-metadata", "artist=Artist", "-metadata", "album=Album"], &path) {
+            eprintln!("ffmpeg not available; skipping");
+            return;
+        }
+        let cache = dir.join("cache");
+        cache_with_album(&cache);
+        let before = std::fs::read(&path).unwrap();
+        let file = path.to_str().unwrap();
+        let common = ["--no-lookup", "--no-decode-check", "--cache-dir", cache.to_str().unwrap()];
+        let run_with = |extra: &[&str]| run(args(&[&common[..], extra, &[file]].concat()));
+        run_with(&["--json", "--title", "Song"]).unwrap();
+        assert_eq!(std::fs::read(&path).unwrap(), before, "--json alone only reads");
+
+        // The cached cover isn't a real image, so it can't be embedded.
+        run_with(&["--in-place", "--no-artwork", "--title", "Song"]).unwrap();
+        let after = read_info(&path, "m4a").unwrap();
+        assert_eq!((after.title.as_str(), after.track), ("Song", (Some(2), Some(2))), "found by the given title");
+        crate::set_json_output(false);
+        std::fs::remove_dir_all(&dir).unwrap();
     }
 
     #[test]

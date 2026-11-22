@@ -122,6 +122,9 @@ pub struct Hit {
     pub isrc: Option<String>,
     /// Album cover URLs with their widths, largest first.
     pub images: Vec<(String, u32)>,
+    pub track_number: Option<u32>,
+    pub disc_number: Option<u32>,
+    pub release_date: Option<String>,
 }
 
 pub struct Client {
@@ -509,6 +512,9 @@ impl Client {
                     album_artists: names(&a["artists"]),
                     isrc: Some(s(&t["external_ids"]["isrc"])).filter(|i| !i.is_empty()),
                     images: images(&a["images"]),
+                    track_number: t["track_number"].as_u64().filter(|&n| n > 0).map(|n| n as u32),
+                    disc_number: t["disc_number"].as_u64().filter(|&n| n > 0).map(|n| n as u32),
+                    release_date: Some(s(&a["release_date"])).filter(|d| !d.is_empty()),
                 })
             })
             .collect())

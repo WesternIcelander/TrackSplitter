@@ -8,6 +8,7 @@
 
 use crate::cache::{
     checksum, normalize, normalize_title, now, strip_brackets, AlbumInfo, ArtistRecord, MISS_TTL_SECS, ArtworkInfo, Cache, DiscInfo, TrackInfo,
+    TrackMatch, TrackSearch,
 };
 use crate::spotify::{self, Credentials, Hit};
 use image::{imageops::FilterType, DynamicImage, ImageFormat};
@@ -1014,6 +1015,138 @@ impl Fetcher {
 
     // ---- search -------------------------------------------------------------
 
+    // ---- tracks by artist and title ----------------------------------------
+
+    /// Tracks called `title` by `artist` (or `album_artist`), with their
+    /// albums, from iTunes and Deezer, or from Spotify when neither has any.
+    /// Only the searches' own results are used, so it's one request per
+    /// service: no album details or covers are fetched. Results are cached
+    /// for 30 days. Returns the matches, and errors from services that failed.
+    pub fn search_tracks(
+        &mut self,
+        artist: &str,
+        album_artist: &str,
+        title: &str,
+        refresh: bool,
+    ) -> (Vec<TrackMatch>, Vec<String>) {
+        let key = track_search_key(artist, album_artist, title);
+        let spotify = self.spotify_ready();
+        if !refresh {
+            if let Some(s) = self.cache.track_search(&key).filter(|s| s.is_fresh(spotify)) {
+                return (s.matches, Vec::new());
+            }
+        }
+        let want: Vec<String> = [artist, album_artist].iter().map(|a| normalize(a)).filter(|a| !a.is_empty()).collect();
+        let keep = |m: &TrackMatch| titles_match(&m.title, title) && track_artist_matches(m, &want);
+        let mut found = Vec::new();
+        let mut errors = Vec::new();
+        for source in [Source::ITunes, Source::Deezer] {
+            let result = match source {
+                Source::ITunes => self.itunes_tracks(artist, title),
+                _ => self.deezer_tracks(artist, title),
+            };
+            match result {
+                Ok(f) => found.extend(f.into_iter().filter(keep)),
+                Err(e) => errors.push(format!("{}: {e}", source.name())),
+            }
+        }
+        // The title exactly as given first, then versions ("Song (Live)"):
+        // both in the list, and as the track listed for an album with both.
+        found.sort_by_key(|m| normalize_title(&m.title) != normalize_title(title));
+        let mut matches = Vec::new();
+        add_track_matches(&mut matches, found.into_iter());
+        // Spotify last, and only its search: the results already name the
+        // album, so no further requests count against its daily quota.
+        let asked_spotify = matches.is_empty() && spotify;
+        if asked_spotify {
+            if let Some(client) = self.spotify.as_mut() {
+                match client.search(&format!("track:{title} artist:{artist}"), None) {
+                    Ok(hits) => add_track_matches(&mut matches, hits.iter().map(spotify_track).filter(keep)),
+                    Err(e) => errors.push(format!("Spotify: {e}")),
+                }
+            }
+        }
+        self.log(&format!("tracks \"{title}\" by {artist}: {} found", matches.len()));
+        if errors.is_empty() {
+            let search = TrackSearch {
+                query: format!("{artist} - {title}"),
+                matches: matches.clone(),
+                checked_at: now(),
+                spotify: asked_spotify,
+            };
+            if let Err(e) = self.cache.save_track_search(&key, &search) {
+                err!("warning: {e}");
+            }
+        }
+        (matches, errors)
+    }
+
+    /// The cached result of `search_tracks`, however old.
+    pub fn cached_track_search(&self, artist: &str, album_artist: &str, title: &str) -> Option<Vec<TrackMatch>> {
+        self.cache.track_search(&track_search_key(artist, album_artist, title)).map(|s| s.matches)
+    }
+
+    fn itunes_tracks(&self, artist: &str, title: &str) -> Result<Vec<TrackMatch>, String> {
+        let term = format!("{artist} {title}");
+        let v = self.itunes("search", &[("term", &term), ("entity", "song"), ("limit", "50")])?;
+        Ok(array(&v, "results")
+            .filter(|r| r["wrapperType"] == "track")
+            .filter_map(|r| {
+                let artist = str_of(&r["artistName"]);
+                let album_artist = Some(str_of(&r["collectionArtistName"])).filter(|a| !a.is_empty());
+                let number = |k: &str| r[k].as_u64().filter(|&n| n > 0).map(|n| n as u32);
+                Some(TrackMatch {
+                    source: "iTunes".into(),
+                    album_id: id_of(&r["collectionId"])?,
+                    album_url: r["collectionViewUrl"].as_str().map(|u| u.split('?').next().unwrap_or(u).to_string()),
+                    album: str_of(&r["collectionName"]),
+                    album_artist: album_artist.unwrap_or_else(|| artist.clone()),
+                    title: str_of(&r["trackName"]),
+                    artist,
+                    track: number("trackNumber"),
+                    track_total: number("trackCount"),
+                    disc: number("discNumber"),
+                    disc_total: number("discCount"),
+                    date: r["releaseDate"].as_str().map(|d| d.chars().take(10).collect()),
+                    genre: Some(str_of(&r["primaryGenreName"])).filter(|g| !g.is_empty()),
+                    isrc: None,
+                    // Apple serves the largest size it has, up to the requested one.
+                    artwork_url: r["artworkUrl100"]
+                        .as_str()
+                        .and_then(|u| u.rsplit_once('/'))
+                        .map(|(base, _)| format!("{base}/3000x3000bb.jpg")),
+                })
+            })
+            .collect())
+    }
+
+    fn deezer_tracks(&self, artist: &str, title: &str) -> Result<Vec<TrackMatch>, String> {
+        let q = format!("artist:\"{}\" track:\"{}\"", artist.replace('"', ""), title.replace('"', ""));
+        let v = self.get_json("https://api.deezer.com/search/track", &[("q", &q), ("limit", "50")])?;
+        if let Some(err) = v.get("error") {
+            return Err(format!("API error: {err}"));
+        }
+        Ok(array(&v, "data")
+            .filter_map(|r| {
+                let a = &r["album"];
+                let id = id_of(&a["id"])?;
+                let artist = str_of(&r["artist"]["name"]);
+                Some(TrackMatch {
+                    source: "Deezer".into(),
+                    album_url: Some(format!("https://www.deezer.com/album/{id}")),
+                    album_id: id,
+                    album: str_of(&a["title"]),
+                    // Deezer's track search doesn't give the album's artist.
+                    album_artist: artist.clone(),
+                    title: str_of(&r["title"]),
+                    artist,
+                    artwork_url: a["cover_xl"].as_str().map(str::to_string),
+                    ..TrackMatch::default()
+                })
+            })
+            .collect())
+    }
+
     fn search_itunes(&self, term: &str) -> Result<Vec<Candidate>, String> {
         let v = self.itunes(
             "search",
@@ -1369,6 +1502,61 @@ fn artist_matches(hit: &Hit, q: &Query) -> bool {
     want.iter().any(|w| have.contains(w))
 }
 
+pub(crate) fn track_search_key(artist: &str, album_artist: &str, title: &str) -> String {
+    let what = format!("{}|{}|{}", normalize(artist), normalize(album_artist), normalize(title));
+    format!("tracks-{}", checksum(what.as_bytes()))
+}
+
+/// A Spotify search hit as a track match. Its album's track count isn't
+/// known without another request, so it's left out.
+fn spotify_track(hit: &Hit) -> TrackMatch {
+    TrackMatch {
+        source: "Spotify".into(),
+        album_id: hit.album_id.clone(),
+        album_url: Some(format!("https://open.spotify.com/album/{}", hit.album_id)),
+        album: hit.album_name.clone(),
+        album_artist: hit.album_artists.join(", "),
+        title: hit.name.clone(),
+        artist: hit.artists.join(", "),
+        track: hit.track_number,
+        disc: hit.disc_number,
+        date: hit.release_date.clone(),
+        isrc: hit.isrc.clone(),
+        artwork_url: hit.images.first().map(|(url, _)| url.clone()),
+        ..TrackMatch::default()
+    }
+}
+
+/// Whether one of the track's artists, or its album's, is one of `want`
+/// (normalized). Lists are split on the usual separators, so "Nanahira" is
+/// one of "Cherry Brown & Nanahira" and "K'naan feat. Nikki Yanofsky".
+fn track_artist_matches(m: &TrackMatch, want: &[String]) -> bool {
+    let mut have = Vec::new();
+    for list in [&m.artist, &m.album_artist] {
+        have.push(normalize(list));
+        let mut parts = vec![list.to_lowercase()];
+        for sep in [", ", ",", " & ", " and ", " feat. ", " feat ", " ft. ", " featuring ", " with ", " x ", " / "] {
+            parts = parts.iter().flat_map(|p| p.split(sep).map(str::to_string).collect::<Vec<_>>()).collect();
+        }
+        have.extend(parts.iter().map(|p| normalize(p)));
+    }
+    want.iter().any(|w| have.contains(w))
+}
+
+/// Add matches not already listed: each album once, by service and ID, and by
+/// album artist and name (the first service wins).
+fn add_track_matches(list: &mut Vec<TrackMatch>, found: impl Iterator<Item = TrackMatch>) {
+    for m in found {
+        let dup = list.iter().any(|x| {
+            (x.source == m.source && x.album_id == m.album_id)
+                || alias_of(&x.album_artist, &x.album) == alias_of(&m.album_artist, &m.album)
+        });
+        if !dup {
+            list.push(m);
+        }
+    }
+}
+
 fn alias_of(artist: &str, album: &str) -> String {
     format!("{}|{}", normalize(artist), normalize(album))
 }
@@ -1557,6 +1745,9 @@ mod tests {
             album_artists: vec!["Cherry Brown".into()],
             isrc: None,
             images: vec![],
+            track_number: None,
+            disc_number: None,
+            release_date: None,
         };
         let q = |artist, album_artist| Query { artist, album_artist, album: "A", title: "T", duration: None };
         assert!(artist_matches(&hit, &q("Cherry Brown, Nanahira", "")));
@@ -1714,6 +1905,102 @@ mod tests {
 
     fn query<'a>(album: &'a str, title: &'a str) -> Query<'a> {
         Query { artist: "Nobody", album_artist: "Nobody", album, title, duration: None }
+    }
+
+    const ITUNES_SONGS: &str = r#"{"resultCount":5,"results":[
+        {"wrapperType":"track","kind":"song","collectionId":11,"trackName":"Wavin' Flag (Coca-Cola Celebration Mix)",
+         "artistName":"K'naan","collectionName":"Troubadour","trackNumber":16,"trackCount":17},
+        {"wrapperType":"track","kind":"song","collectionId":11,"trackName":"Wavin' Flag","artistName":"K'naan",
+         "collectionName":"Troubadour","collectionViewUrl":"https://music.apple.com/us/album/troubadour/11?uo=4",
+         "artworkUrl100":"https://is1.mzstatic.com/image/thumb/a/b/100x100bb.jpg","trackNumber":7,"trackCount":17,
+         "discNumber":1,"discCount":1,"releaseDate":"2009-01-01T08:00:00Z","primaryGenreName":"Hip-Hop/Rap"},
+        {"wrapperType":"track","kind":"song","collectionId":12,"trackName":"Wavin' Flag (Celebration Mix)",
+         "artistName":"K'naan","collectionName":"Hits 2010","collectionArtistName":"Various Artists",
+         "artworkUrl100":"https://is1.mzstatic.com/image/thumb/c/d/100x100bb.jpg","trackNumber":3,"trackCount":20,
+         "discNumber":2,"discCount":2},
+        {"wrapperType":"track","kind":"song","collectionId":13,"trackName":"Wavin' Flag","artistName":"Someone Else",
+         "collectionName":"Covers"},
+        {"wrapperType":"track","kind":"song","collectionId":14,"trackName":"Take a Minute","artistName":"K'naan",
+         "collectionName":"Troubadour"}]}"#;
+
+    const DEEZER_TRACKS: &str = r#"{"data":[
+        {"title":"Wavin' Flag","artist":{"name":"K'naan"},"album":{"id":21,"title":"Troubadour","cover_xl":"https://d/1.jpg"}},
+        {"title":"Wavin' Flag","artist":{"name":"K'naan feat. Will.i.am"},"album":{"id":22,"title":"Wavin' Flag","cover_xl":"https://d/2.jpg"}}]}"#;
+
+    #[test]
+    fn searches_tracks_by_artist_and_title_without_album_details() {
+        let server = MockServer::start(|p| {
+            if p.starts_with("/itunes.apple.com/search") && param(p, "entity") == "song" {
+                mock::ok(ITUNES_SONGS)
+            } else if p.starts_with("/api.deezer.com/search/track") {
+                mock::ok(DEEZER_TRACKS)
+            } else {
+                empty(p).unwrap_or_else(mock::not_found)
+            }
+        });
+        let (mut f, dir) = mock_fetcher(&server, "tracks");
+        let (found, errors) = f.search_tracks("K'naan", "", "Wavin' Flag", false);
+        assert!(errors.is_empty(), "{errors:?}");
+        let albums: Vec<(&str, &str)> = found.iter().map(|m| (m.source.as_str(), m.album.as_str())).collect();
+        assert_eq!(
+            albums,
+            [("iTunes", "Troubadour"), ("Deezer", "Wavin' Flag"), ("iTunes", "Hits 2010")],
+            "other artists and titles left out, Deezer's Troubadour listed once, the exact title before a mix"
+        );
+        let first = &found[0];
+        assert_eq!(first.artwork_url.as_deref(), Some("https://is1.mzstatic.com/image/thumb/a/b/3000x3000bb.jpg"));
+        assert_eq!(first.album_url.as_deref(), Some("https://music.apple.com/us/album/troubadour/11"));
+        assert_eq!((first.track, first.track_total, first.date.as_deref()), (Some(7), Some(17), Some("2009-01-01")));
+        assert_eq!(found[2].album_artist, "Various Artists");
+        assert_eq!(found[1].artwork_url.as_deref(), Some("https://d/2.jpg"));
+        assert_eq!(server.requests().len(), 2, "one search each, no album details or covers: {:?}", server.requests());
+
+        let again = f.search_tracks("K'naan", "", "Wavin' Flag", false).0;
+        assert_eq!(again, found);
+        assert_eq!(server.requests().len(), 2, "cached");
+        assert_eq!(f.cached_track_search("K'naan", "", "Wavin' Flag"), Some(found));
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn track_search_asks_spotify_only_when_nothing_else_has_it_and_only_searches() {
+        let server = MockServer::start(|p| {
+            if p.starts_with("/api.spotify.com/v1/search") && param(p, "type") == "track" {
+                mock::ok(
+                    r#"{"tracks":{"items":[{"name":"Only Here","artists":[{"name":"Indie"}],"track_number":2,
+                    "disc_number":1,"external_ids":{"isrc":"XX1"},"album":{"id":"sp1","name":"Rare",
+                    "artists":[{"name":"Indie"}],"release_date":"2021-05-05","total_tracks":9,
+                    "images":[{"url":"https://i.scdn.co/big","width":640},{"url":"https://i.scdn.co/small","width":64}]}}]}}"#,
+                )
+            } else {
+                empty(p).unwrap_or_else(mock::not_found)
+            }
+        });
+        let (mut f, dir) = mock_fetcher(&server, "tracks-spotify");
+        let (found, errors) = f.search_tracks("Indie", "", "Only Here", false);
+        assert!(errors.is_empty(), "{errors:?}");
+        assert_eq!(found.len(), 1);
+        let m = &found[0];
+        assert_eq!((m.source.as_str(), m.album.as_str(), m.isrc.as_deref()), ("Spotify", "Rare", Some("XX1")));
+        assert_eq!((m.track, m.track_total, m.date.as_deref()), (Some(2), None, Some("2021-05-05")));
+        assert_eq!(m.artwork_url.as_deref(), Some("https://i.scdn.co/big"));
+        let spotify: Vec<String> =
+            server.requests().into_iter().filter(|r| r.starts_with("/api.spotify.com")).collect();
+        assert_eq!(spotify.len(), 1, "one search, nothing else: {spotify:?}");
+
+        // With iTunes or Deezer finding it, Spotify isn't asked.
+        let server = MockServer::start(|p| {
+            if p.starts_with("/api.deezer.com/search/track") {
+                mock::ok(DEEZER_TRACKS)
+            } else {
+                empty(p).unwrap_or_else(mock::not_found)
+            }
+        });
+        let (mut f, dir2) = mock_fetcher(&server, "tracks-no-spotify");
+        assert!(!f.search_tracks("K'naan", "", "Wavin' Flag", false).0.is_empty());
+        assert_eq!(server.count("/api.spotify.com"), 0);
+        std::fs::remove_dir_all(&dir).unwrap();
+        std::fs::remove_dir_all(&dir2).unwrap();
     }
 
     #[test]

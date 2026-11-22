@@ -78,6 +78,10 @@ pub struct MetadataArgs {
     #[arg(long, value_name = "IMAGE", conflicts_with = "no_artwork")]
     artwork: Option<PathBuf>,
 
+    /// Without --album, list at most this many of the albums with the track
+    #[arg(long, value_name = "N", default_value_t = 10)]
+    limit: usize,
+
     /// Also replace values the files already have. A cover is only replaced
     /// by a larger one.
     #[arg(long)]
@@ -222,6 +226,9 @@ pub fn run(args: MetadataArgs) -> Result<(), String> {
             return Err("--output and --in-place need audio files or folders".into());
         }
         crate::set_json_output(true);
+        if args.album.is_none() {
+            return search_known(&args);
+        }
         return look_up_known(&args, &known);
     }
     if args.artwork.is_some() && !args.common.no_lookup {
@@ -736,6 +743,87 @@ fn known_record(args: &MetadataArgs, known: &[(&'static str, String)]) -> Result
     };
     crate::spotify_notice(fetcher.as_ref(), &mut report);
     Ok((record, report.notices))
+}
+
+/// List the albums with the track given by --artist (or --album-artist) and
+/// --title, as JSON, from search results alone. An error when there are none,
+/// unless only the cache was to be used (--no-lookup).
+fn search_known(args: &MetadataArgs) -> Result<(), String> {
+    let (records, notices) = search_records(args)?;
+    let found = !records.is_empty();
+    print_json(&records, &notices);
+    if found || args.common.no_lookup {
+        Ok(())
+    } else {
+        Err("no album with the track was found".into())
+    }
+}
+
+/// The albums with the track given on the command line, and any notices.
+fn search_records(args: &MetadataArgs) -> Result<(Vec<TrackJson>, Vec<String>), String> {
+    let field = |v: &Option<String>| v.as_deref().unwrap_or("").trim().to_string();
+    let (artist, album_artist, title) = (field(&args.artist), field(&args.album_artist), field(&args.title));
+    if title.is_empty() || (artist.is_empty() && album_artist.is_empty()) {
+        return Err("without --album, give --title and --artist to list the albums with the track".into());
+    }
+    if args.artwork.is_some() {
+        return Err("--artwork needs --album".into());
+    }
+    let common = &args.common;
+    let mut report = Report::default();
+    let Some(mut fetcher) = open_fetcher(common, &mut report) else {
+        return Ok((Vec::new(), report.notices));
+    };
+    let matches = if common.no_lookup || common.dry_run {
+        fetcher.cached_track_search(&artist, &album_artist, &title).unwrap_or_else(|| {
+            report.notice("this track hasn't been searched for before, so it isn't in the cache");
+            Vec::new()
+        })
+    } else {
+        let (matches, errors) = fetcher.search_tracks(&artist, &album_artist, &title, common.refresh_lookup);
+        for e in errors {
+            report.notice(e);
+        }
+        matches
+    };
+    crate::spotify_notice(Some(&fetcher), &mut report);
+    let records = matches.iter().take(args.limit).map(|m| match_record(m, common.no_artwork)).collect();
+    Ok((records, report.notices))
+}
+
+/// A track found by searching, in the JSON output. Its artwork is the cover's
+/// address on the service.
+fn match_record(m: &cache::TrackMatch, no_artwork: bool) -> TrackJson {
+    let text = |s: &str| Some(s.to_string()).filter(|s| !s.is_empty());
+    // A disc number only for albums with more than one, as in files.
+    let multi_disc = m.disc_total.is_some_and(|n| n > 1);
+    TrackJson {
+        tags: Some(TagsJson {
+            title: text(&m.title),
+            artist: text(&m.artist),
+            album: text(&m.album),
+            album_artist: text(&m.album_artist),
+            track: m.track,
+            track_total: m.track_total,
+            disc: m.disc.filter(|_| multi_disc),
+            disc_total: m.disc_total.filter(|_| multi_disc),
+            isrc: m.isrc.clone(),
+            date: m.date.clone(),
+            genre: m.genre.clone(),
+            ..TagsJson::default()
+        }),
+        artwork: m.artwork_url.clone().filter(|_| !no_artwork),
+        album: Some(AlbumJson {
+            source: m.source.clone(),
+            id: m.album_id.clone(),
+            url: m.album_url.clone(),
+            artist: m.album_artist.clone(),
+            title: m.album.clone(),
+            matched_by: "name",
+            names_only: true,
+        }),
+        ..TrackJson::default()
+    }
 }
 
 /// The image given with --artwork, and its full path for the JSON.
@@ -1613,6 +1701,57 @@ mod tests {
         assert_eq!(cover(&path), std::fs::read(&new).unwrap(), "embedded exactly as given, unscaled");
         assert!(!cache.join("scaled").exists(), "nothing cached");
         crate::set_json_output(false);
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn lists_albums_with_a_track_when_no_album_is_given() {
+        let dir = temp_dir("search");
+        let cache_dir = dir.to_str().unwrap();
+        let search = |extra: &[&str]| {
+            let base = ["--no-lookup", "--cache-dir", cache_dir, "--artist", "K'naan", "--title", "Wavin' Flag"];
+            search_records(&args(&[&base[..], extra].concat()))
+        };
+        let (records, notices) = search(&[]).unwrap();
+        assert!(records.is_empty());
+        assert!(notices[0].contains("isn't in the cache"), "{notices:?}");
+
+        let m = |album: &str, disc_total| cache::TrackMatch {
+            source: "iTunes".into(),
+            album_id: album.len().to_string(),
+            album: album.into(),
+            album_artist: "K'naan".into(),
+            title: "Wavin' Flag".into(),
+            artist: "K'naan".into(),
+            track: Some(7),
+            disc: Some(1),
+            disc_total: Some(disc_total),
+            artwork_url: Some(format!("https://art/{album}.jpg")),
+            ..cache::TrackMatch::default()
+        };
+        let saved = cache::TrackSearch {
+            query: String::new(),
+            matches: vec![m("Troubadour", 1), m("Deluxe", 2), m("Single", 1)],
+            checked_at: cache::now(),
+            spotify: false,
+        };
+        let key = crate::lookup::track_search_key("K'naan", "", "Wavin' Flag");
+        Cache::new(dir.clone()).save_track_search(&key, &saved).unwrap();
+
+        let (records, notices) = search(&["--limit", "2"]).unwrap();
+        assert!(notices.is_empty(), "{notices:?}");
+        assert_eq!(records.len(), 2, "--limit");
+        let r = &records[0];
+        assert_eq!(r.artwork.as_deref(), Some("https://art/Troubadour.jpg"), "a link, not a cached file");
+        let album = r.album.as_ref().unwrap();
+        assert_eq!((album.title.as_str(), album.names_only), ("Troubadour", true));
+        let tags = |i: usize| records[i].tags.as_ref().unwrap();
+        assert_eq!((tags(0).track, tags(0).disc), (Some(7), None), "no disc number on a single disc");
+        assert_eq!((tags(1).disc, tags(1).disc_total), (Some(1), Some(2)));
+
+        assert!(search(&["--artwork", "a.png"]).unwrap_err().contains("needs --album"));
+        let no_title = args(&["--no-lookup", "--cache-dir", cache_dir, "--artist", "K'naan"]);
+        assert!(search_records(&no_title).unwrap_err().contains("--title"));
         std::fs::remove_dir_all(&dir).unwrap();
     }
 

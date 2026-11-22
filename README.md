@@ -58,6 +58,7 @@ tracksplitter metadata <files or folders...> -o <output folder>
 tracksplitter metadata <files or folders...> --in-place
 tracksplitter metadata <files or folders...> --json
 tracksplitter metadata --artist <artist> --album <album> --title <title> [--artwork <image>]
+tracksplitter metadata --artist <artist> --title <title> [--limit <n>]
 ```
 
 - `-o <folder>` writes updated copies, keeping the folder structure.
@@ -72,6 +73,10 @@ tracksplitter metadata --artist <artist> --album <album> --title <title> [--artw
   With files, they replace each file's own, both for identifying the album
   and in what is written. Without files, the track is looked up and its
   metadata printed as JSON.
+- Without `--album`, the albums with the track are listed instead, to pick
+  one from: give `--title` and `--artist` (or `--album-artist`), then look
+  the track up again with the chosen album. See
+  [Tracks without an album](#tracks-without-an-album).
 - `--artwork <image>` gives the album's cover. It identifies the album the
   same way a file's embedded cover does. Without files, the JSON gives it as
   the track's artwork when the album's cover isn't in the cache, such as with
@@ -110,6 +115,29 @@ this from .m4a files by default (`--keep-purchase-info` keeps it):
   summary.
 
 Apple's catalog IDs (`cnID`, `plID`, `atID`) and the purchase date are kept.
+
+### Tracks without an album
+
+Without `--album` (and without files), TrackSplitter lists the albums with a
+track of that title by that artist, as [JSON](#json-output):
+
+- iTunes and Deezer are searched for the track, one request each. Spotify is
+  only asked when neither finds anything, and then only searched once: its
+  results already name the album, so nothing else counts against its daily
+  quota.
+- The list comes from the search results alone. No album details are
+  fetched, so tags such as copyright, label and barcode are missing, and
+  Deezer's results have no track numbers or dates. `artwork` is the cover's
+  address on the service; nothing is downloaded.
+- A track is listed when its title matches, ignoring a bracketed suffix
+  (versions such as `(Live)` are listed after the exact title), and one of
+  its artists matches. Each album is listed once, iTunes first, up to
+  `--limit` albums (10 by default).
+- The search is cached for 30 days, so asking again costs nothing.
+  `--no-lookup` lists only what's cached from an earlier search.
+- `--artwork` can't be used, since covers aren't downloaded to compare.
+
+Exit code 1 when no album has the track, unless `--no-lookup` was used.
 
 ### JSON output
 
@@ -150,8 +178,8 @@ holds a single JSON document; progress and the summary go to stderr instead.
 }
 ```
 
-- `tracks` has one entry per file, in order, or a single entry for a track
-  given on the command line.
+- `tracks` has one entry per file, in order, a single entry for a track
+  given on the command line, or one per album without `--album`.
 - `path` is the file read, and `output` where its copy went with `-o`. Both
   are left out for a track given on the command line.
 - `tags` holds every tag the file has once updated (or would have, without
@@ -159,7 +187,7 @@ holds a single JSON document; progress and the summary go to stderr instead.
   `artists` (a list, the `ARTISTS` tag), `disc`, `discTotal`, `isrc`,
   `label` and `barcode`.
 - `artwork` is the album's cover in the cache, or else the image given with
-  `--artwork`. For files, it's the given image whenever there is one. It's left out when there's neither, or with `--no-artwork`.
+  `--artwork`. Without `--album`, it's the cover's address on the service. For files, it's the given image whenever there is one. It's left out when there's neither, or with `--no-artwork`.
   Read or copy it, but don't move or change it.
 - `album` is the album the track was identified as, left out when it wasn't.
   `matchedBy` is `artwork`, `appleId` or `name`. `namesOnly` means it was
@@ -195,8 +223,8 @@ Exit code 1 with `metadata`:
 - a file's tags can't be read or written, or a copy can't be made
 - neither files nor `--title`, `--artist`, `--album` or `--album-artist` are
   given, or files are given without `-o`, `--in-place` or `--json`
-- a track given on the command line isn't identified, unless `--no-lookup`
-  was used (the JSON is still printed)
+- a track given on the command line isn't identified, or without `--album`
+  no album has it, unless `--no-lookup` was used (the JSON is still printed)
 
 If the process is stopped from outside, the usual codes apply, for example
 130 after Ctrl-C.

@@ -88,6 +88,59 @@ pub struct ArtworkInfo {
     pub height: u32,
 }
 
+/// A track found by artist and title (without an album), from a search's own
+/// results: no album details are fetched.
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+pub struct TrackMatch {
+    /// "iTunes", "Deezer" or "Spotify".
+    pub source: String,
+    pub album_id: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub album_url: Option<String>,
+    pub album: String,
+    pub album_artist: String,
+    pub title: String,
+    pub artist: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub track: Option<u32>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub track_total: Option<u32>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub disc: Option<u32>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub disc_total: Option<u32>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub date: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub genre: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub isrc: Option<String>,
+    /// The cover on the service.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub artwork_url: Option<String>,
+}
+
+/// The result of searching for a track by artist and title.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct TrackSearch {
+    /// What was searched for (for people reading the cache).
+    pub query: String,
+    pub matches: Vec<TrackMatch>,
+    pub checked_at: u64,
+    /// Whether Spotify was asked.
+    #[serde(default)]
+    pub spotify: bool,
+}
+
+impl TrackSearch {
+    /// Recent enough to use. Finding nothing without Spotify is searched
+    /// again once Spotify is available.
+    pub fn is_fresh(&self, spotify_enabled: bool) -> bool {
+        now().saturating_sub(self.checked_at) < MISS_TTL_SECS
+            && (!self.matches.is_empty() || self.spotify || !spotify_enabled)
+    }
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct LookupRecord {
     /// Album key, or None when nothing matched.
@@ -211,6 +264,14 @@ impl Cache {
             spotify,
         };
         write_json(&self.dir.join("lookups").join(format!("{checksum}.json")), &rec)
+    }
+
+    pub fn track_search(&self, key: &str) -> Option<TrackSearch> {
+        read_json(&self.dir.join("searches").join(format!("{key}.json")))
+    }
+
+    pub fn save_track_search(&self, key: &str, search: &TrackSearch) -> Result<(), String> {
+        write_json(&self.dir.join("searches").join(format!("{key}.json")), search)
     }
 
     pub fn album(&self, key: &str) -> Option<AlbumInfo> {

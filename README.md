@@ -57,7 +57,7 @@ files. (`tracksplitter repair`, its old name, still works.)
 tracksplitter metadata <files or folders...> -o <output folder>
 tracksplitter metadata <files or folders...> --in-place
 tracksplitter metadata <files or folders...> --json
-tracksplitter metadata --artist <artist> --album <album> --title <title>
+tracksplitter metadata --artist <artist> --album <album> --title <title> [--artwork <image>]
 ```
 
 - `-o <folder>` writes updated copies, keeping the folder structure.
@@ -72,6 +72,13 @@ tracksplitter metadata --artist <artist> --album <album> --title <title>
   With files, they replace each file's own, both for identifying the album
   and in what is written. Without files, the track is looked up and its
   metadata printed as JSON.
+- `--artwork <image>` gives the album's cover. It identifies the album the
+  same way a file's embedded cover does. Without files, the JSON gives it as
+  the track's artwork when the album's cover isn't in the cache, such as with
+  `--no-lookup`. With files, it replaces each file's cover; this needs
+  `--no-lookup`. It's embedded exactly as given, without scaling
+  (`--artwork-max-size` doesn't apply), so give it at the size you want. The
+  image is never copied into the cache.
 - `--json` prints each file's metadata as JSON (see [JSON output](#json-output)).
 - `-n` shows what would change without writing anything.
 - `--no-lookup` uses only what's already in the cache, without going online.
@@ -151,9 +158,9 @@ holds a single JSON document; progress and the summary go to stderr instead.
   `-o` or `--in-place`). Tags with no value are left out. The other keys are
   `artists` (a list, the `ARTISTS` tag), `disc`, `discTotal`, `isrc`,
   `label` and `barcode`.
-- `artwork` is the album's cover in the cache, left out when the album isn't
-  identified, it has no cover, or with `--no-artwork`. It belongs to the
-  cache: read or copy it, but don't move or change it.
+- `artwork` is the album's cover in the cache, or else the image given with
+  `--artwork`. For files, it's the given image whenever there is one. It's left out when there's neither, or with `--no-artwork`.
+  Read or copy it, but don't move or change it.
 - `album` is the album the track was identified as, left out when it wasn't.
   `matchedBy` is `artwork`, `appleId` or `name`. `namesOnly` means it was
   matched by name with no cover to compare, so it's worth checking.

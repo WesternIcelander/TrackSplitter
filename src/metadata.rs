@@ -70,6 +70,14 @@ pub struct MetadataArgs {
     #[arg(long)]
     album_artist: Option<String>,
 
+    /// A cover image of the track's album, used to identify it. Without
+    /// files, it's the track's artwork in the JSON when the album's cover
+    /// isn't in the cache. With files (needs --no-lookup), it replaces each
+    /// file's cover, embedded as it is (--artwork-max-size doesn't apply).
+    /// The image isn't copied into the cache.
+    #[arg(long, value_name = "IMAGE", conflicts_with = "no_artwork")]
+    artwork: Option<PathBuf>,
+
     /// Also replace values the files already have. A cover is only replaced
     /// by a larger one.
     #[arg(long)]
@@ -207,7 +215,7 @@ pub fn run(args: MetadataArgs) -> Result<(), String> {
     let known = args.known_tags();
     let writing = args.output.is_some() || args.in_place;
     if args.paths.is_empty() {
-        if known.is_empty() {
+        if known.is_empty() && args.artwork.is_none() {
             return Err("give audio files or folders, or a track's --title, --artist and --album to look up".into());
         }
         if writing {
@@ -215,6 +223,9 @@ pub fn run(args: MetadataArgs) -> Result<(), String> {
         }
         crate::set_json_output(true);
         return look_up_known(&args, &known);
+    }
+    if args.artwork.is_some() && !args.common.no_lookup {
+        return Err("--artwork with files needs --no-lookup".into());
     }
     if !writing && !args.json {
         return Err("give --output or --in-place, or --json to print metadata without changing files".into());
@@ -229,6 +240,14 @@ pub fn run(args: MetadataArgs) -> Result<(), String> {
     if files.is_empty() {
         return Err("no .m4a, .mp3 or .flac files found".into());
     }
+
+    // The given cover replaces each file's own: for identifying the album,
+    // and as what is embedded. It's embedded exactly as given, unscaled, so
+    // the result doesn't depend on TrackSplitter's image encoder.
+    let given = match &args.artwork {
+        Some(path) => Some(read_given_art(path)?),
+        None => None,
+    };
 
     // Without online lookup (or in a dry run), the cache is still used.
     let offline = common.no_lookup || common.dry_run;
@@ -259,6 +278,10 @@ pub fn run(args: MetadataArgs) -> Result<(), String> {
             }
         };
         let original = apply_known(&mut info, &known);
+        let own_cover = match &given {
+            Some((bytes, _)) => info.cover.replace(bytes.clone()),
+            None => None,
+        };
 
         let mut attention = Vec::new();
 
@@ -319,7 +342,9 @@ pub fn run(args: MetadataArgs) -> Result<(), String> {
         // Cover: add one if the file has none; with --overwrite-tags, replace
         // it with a larger one.
         let mut cover: Option<(PathBuf, u32)> = None;
-        if !common.no_artwork {
+        // The given cover, unless the file already has exactly that.
+        let given_cover = given.as_ref().map(|(bytes, _)| bytes).filter(|b| own_cover.as_ref() != Some(*b));
+        if !common.no_artwork && given.is_none() {
             let cached = album.zip(fetcher.as_ref()).and_then(|(a, f)| f.cache().artwork_path(a));
             if let Some(full) = cached {
                 // The size it will have once scaled to --artwork-max-size.
@@ -339,6 +364,9 @@ pub fn run(args: MetadataArgs) -> Result<(), String> {
         let mut what: Vec<String> = changes.iter().map(Change::describe).collect();
         if let Some((_, w)) = &cover {
             what.push(format!("cover {w}px"));
+        }
+        if let Some(e) = given_cover {
+            what.push(format!("cover {}px (given)", image_width(e).unwrap_or(0)));
         }
         let mut strip = !args.keep_purchase_info && (!info.purchase_tags.is_empty() || info.purchase_sinf);
         if strip && info.purchase_sinf {
@@ -399,7 +427,10 @@ pub fn run(args: MetadataArgs) -> Result<(), String> {
             path: Some(label.clone()),
             output: copying.then(|| dest.display().to_string()),
             tags: Some(final_tags(&info, &changes)),
-            artwork: artwork_json(common, fetcher.as_ref(), album),
+            artwork: match &given {
+                Some((_, shown)) => Some(shown.clone()),
+                None => artwork_json(common, fetcher.as_ref(), album),
+            },
             album: album.zip(matched).map(|(a, m)| AlbumJson::new(a, m)),
             changes: what.clone(),
             written: Some(false),
@@ -440,6 +471,7 @@ pub fn run(args: MetadataArgs) -> Result<(), String> {
             }
         }
         let cover_bytes = match &cover {
+            _ if given_cover.is_some() => given_cover.cloned(),
             Some((full, _)) => {
                 let path = scaler.fit(full, true).unwrap_or_else(|e| {
                     attention.push(format!("{e}; cover embedded at full size"));
@@ -643,7 +675,7 @@ impl Identifier {
 /// and print its metadata as JSON. An error when the album isn't identified,
 /// unless only the cache was to be used (--no-lookup).
 fn look_up_known(args: &MetadataArgs, known: &[(&'static str, String)]) -> Result<(), String> {
-    let (record, notices) = known_record(args, known);
+    let (record, notices) = known_record(args, known)?;
     let found = record.album.is_some();
     print_json(&[record], &notices);
     if found || args.common.no_lookup {
@@ -654,13 +686,23 @@ fn look_up_known(args: &MetadataArgs, known: &[(&'static str, String)]) -> Resul
 }
 
 /// The metadata of the track given on the command line, and any notices.
-fn known_record(args: &MetadataArgs, known: &[(&'static str, String)]) -> (TrackJson, Vec<String>) {
+fn known_record(args: &MetadataArgs, known: &[(&'static str, String)]) -> Result<(TrackJson, Vec<String>), String> {
     let common = &args.common;
+    let mut info = FileInfo::default();
+    apply_known(&mut info, known);
+    // The given cover is only read: it identifies the album like a file's
+    // embedded cover, and is never copied into the cache.
+    let given_art = match &args.artwork {
+        Some(path) => {
+            let (bytes, shown) = read_given_art(path)?;
+            info.cover = Some(bytes);
+            Some(shown)
+        }
+        None => None,
+    };
     let mut report = Report::default();
     let offline = common.no_lookup || common.dry_run;
     let mut fetcher = open_fetcher(common, &mut report);
-    let mut info = FileInfo::default();
-    apply_known(&mut info, known);
 
     let mut warnings = Vec::new();
     let resolved = fetcher
@@ -687,13 +729,23 @@ fn known_record(args: &MetadataArgs, known: &[(&'static str, String)]) -> (Track
     let changes = plan(&info, &build_tags(&entry_for(&info), album, track), &artists, false);
     let record = TrackJson {
         tags: Some(final_tags(&info, &changes)),
-        artwork: artwork_json(common, fetcher.as_ref(), album),
+        artwork: artwork_json(common, fetcher.as_ref(), album).or(given_art),
         album: album.zip(matched).map(|(a, m)| AlbumJson::new(a, m)),
         warnings,
         ..TrackJson::default()
     };
     crate::spotify_notice(fetcher.as_ref(), &mut report);
-    (record, report.notices)
+    Ok((record, report.notices))
+}
+
+/// The image given with --artwork, and its full path for the JSON.
+fn read_given_art(path: &Path) -> Result<(Vec<u8>, String), String> {
+    let bytes = std::fs::read(path).map_err(|e| format!("cannot read {}: {e}", path.display()))?;
+    if image_width(&bytes).is_none() {
+        return Err(format!("{} isn't an image", path.display()));
+    }
+    let full = std::fs::canonicalize(path).unwrap_or_else(|_| path.to_path_buf());
+    Ok((bytes, full.display().to_string()))
 }
 
 /// A file's names as a recording entry, for `build_tags`.
@@ -755,8 +807,8 @@ struct TrackJson {
     /// Every tag the file has (or would have) once updated.
     #[serde(skip_serializing_if = "Option::is_none")]
     tags: Option<TagsJson>,
-    /// The album's cover in the cache. For reading or copying only: it's
-    /// TrackSplitter's, so don't move or change it.
+    /// The album's cover in the cache, else the image given with --artwork.
+    /// For reading or copying only: don't move or change it.
     #[serde(skip_serializing_if = "Option::is_none")]
     artwork: Option<String>,
     /// The album the track was identified as.
@@ -1454,7 +1506,7 @@ mod tests {
         cache_with_album(&dir);
         let cache_dir = dir.to_str().unwrap();
         let a = args(&["--no-lookup", "--cache-dir", cache_dir, "--artist", "Artist", "--album", "Album", "--title", "Song"]);
-        let (r, notices) = known_record(&a, &a.known_tags());
+        let (r, notices) = known_record(&a, &a.known_tags()).unwrap();
         assert!(notices.is_empty(), "{notices:?}");
         let tags = r.tags.unwrap();
         assert_eq!((tags.track, tags.track_total, tags.isrc.as_deref()), (Some(2), Some(2), Some("ISRC2")));
@@ -1466,7 +1518,7 @@ mod tests {
         assert!(r.path.is_none() && r.written.is_none());
 
         let a = args(&["--no-lookup", "--cache-dir", cache_dir, "--artist", "Nobody", "--album", "Nothing", "--title", "Song"]);
-        let (r, _) = known_record(&a, &a.known_tags());
+        let (r, _) = known_record(&a, &a.known_tags()).unwrap();
         assert!(r.album.is_none() && r.artwork.is_none());
         assert!(r.warnings[0].starts_with("album not identified"), "{:?}", r.warnings);
         assert_eq!(r.tags.unwrap().title.as_deref(), Some("Song"));
@@ -1490,12 +1542,88 @@ mod tests {
     }
 
     #[test]
+    fn given_artwork_identifies_the_album_and_is_not_cached() {
+        let dir = temp_dir("artwork");
+        let cache_dir = dir.join("cache");
+        cache_with_album(&cache_dir);
+        // A real cover for the cached album, and a different picture.
+        let cover = dir.join("cover.png");
+        let other = dir.join("other.png");
+        image::RgbImage::from_fn(64, 64, |x, _| image::Rgb([(x * 4) as u8, 0, 200])).save(&cover).unwrap();
+        image::RgbImage::from_fn(64, 64, |_, y| image::Rgb([0, (y * 4) as u8, 0])).save(&other).unwrap();
+        let cache = Cache::new(cache_dir.clone());
+        let mut a = cache.album("itunes-42").unwrap();
+        a.fingerprint = crate::lookup::fingerprint_hex(&std::fs::read(&cover).unwrap()).unwrap();
+        a.name_only = true;
+        cache.save_album(&mut a).unwrap();
+        let artwork_files = || std::fs::read_dir(cache_dir.join("artwork")).unwrap().count();
+        let before = artwork_files();
+
+        let look_up = |art: &Path, artist: &str| {
+            let a = args(&[
+                "--no-lookup", "--cache-dir", cache_dir.to_str().unwrap(), "--artist", artist, "--album", "Album",
+                "--title", "Song", "--artwork", art.to_str().unwrap(),
+            ]);
+            known_record(&a, &a.known_tags()).unwrap().0
+        };
+        let r = look_up(&cover, "Artist");
+        let album = r.album.unwrap();
+        assert_eq!((album.matched_by, album.names_only), ("artwork", false), "the cover confirms the album");
+        assert!(r.artwork.unwrap().contains("/cache/artwork/"), "the cached cover comes first");
+
+        let r = look_up(&other, "Nobody");
+        assert!(r.album.is_none());
+        let given = std::fs::canonicalize(&other).unwrap();
+        assert_eq!(r.artwork.as_deref(), Some(given.to_str().unwrap()), "else the given image");
+        assert_eq!(artwork_files(), before, "no image was copied into the cache");
+
+        let a = args(&["--no-lookup", "--title", "Song", "--artwork", dir.join("missing.png").to_str().unwrap()]);
+        assert!(known_record(&a, &a.known_tags()).unwrap_err().contains("cannot read"));
+        std::fs::write(dir.join("text.png"), "not an image").unwrap();
+        let a = args(&["--no-lookup", "--title", "Song", "--artwork", dir.join("text.png").to_str().unwrap()]);
+        assert!(known_record(&a, &a.known_tags()).unwrap_err().contains("isn't an image"));
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn given_artwork_replaces_a_files_cover() {
+        let dir = temp_dir("replace");
+        let path = dir.join("a.m4a");
+        let old = dir.join("old.png");
+        let new = dir.join("new.png");
+        image::RgbImage::from_pixel(32, 32, image::Rgb([200, 0, 0])).save(&old).unwrap();
+        image::RgbImage::from_fn(300, 200, |x, _| image::Rgb([0, x as u8, 0])).save(&new).unwrap();
+        let ok = ffmpeg(&["-metadata", "title=T"], &path);
+        if !ok {
+            eprintln!("ffmpeg not available; skipping");
+            return;
+        }
+        write_tags(&path, "m4a", &[], Some(&std::fs::read(&old).unwrap()), &[]).unwrap();
+        let cache = dir.join("cache");
+        let run_with = |extra: &[&str]| {
+            let base = ["--no-lookup", "--no-decode-check", "--cache-dir", cache.to_str().unwrap()];
+            run(args(&[&base[..], extra, &[path.to_str().unwrap()]].concat()))
+        };
+        let art = new.to_str().unwrap();
+        run_with(&["--json", "--artwork", art]).unwrap();
+        let cover = |p: &Path| read_info(p, "m4a").unwrap().cover.unwrap();
+        assert_eq!(cover(&path), std::fs::read(&old).unwrap(), "--json alone changes nothing");
+
+        run_with(&["--in-place", "--artwork-max-size", "150", "--artwork", art]).unwrap();
+        assert_eq!(cover(&path), std::fs::read(&new).unwrap(), "embedded exactly as given, unscaled");
+        assert!(!cache.join("scaled").exists(), "nothing cached");
+        crate::set_json_output(false);
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
     fn needs_files_or_tags_and_somewhere_to_write() {
         let err = |a: &[&str]| run(args(a)).unwrap_err();
         assert!(err(&[]).contains("--title"));
         assert!(err(&["--title", " "]).contains("--title"), "an empty tag isn't a tag");
         assert!(err(&["--title", "T", "--in-place"]).contains("need audio files"));
         assert!(err(&["some.m4a"]).contains("--json"));
+        assert!(err(&["some.m4a", "--json", "--artwork", "a.jpg"]).contains("needs --no-lookup"));
     }
 
     #[test]

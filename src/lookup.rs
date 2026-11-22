@@ -1504,6 +1504,12 @@ fn aspect(img: &DynamicImage) -> f32 {
     img.width() as f32 / img.height().max(1) as f32
 }
 
+/// An image's fingerprint as the cache stores it, for tests.
+#[cfg(test)]
+pub fn fingerprint_hex(bytes: &[u8]) -> Option<String> {
+    Some(to_hex(&fingerprint(&image::load_from_memory(bytes).ok()?)))
+}
+
 fn fingerprint(img: &DynamicImage) -> Vec<u8> {
     img.resize_exact(FINGERPRINT_SIZE, FINGERPRINT_SIZE, FilterType::Triangle)
         .to_rgb8()

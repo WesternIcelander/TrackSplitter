@@ -34,7 +34,7 @@ paths in the JSON are read relative to the JSON file.
 | `--min-duration <SECS>` | Skip entries shorter than this (for example, partial tracks) |
 | `--no-artwork` | Don't embed artwork |
 | `--artwork-max-size <PX>` | Scale embedded artwork so its longest side is at most this (default `1400`, `0` = no limit) |
-| `--no-lookup` | Don't look up album metadata and full-size artwork online (see below) |
+| `--no-lookup` | Don't look up album metadata and full-size artwork online (see below). `metadata` doesn't look up online unless given `--lookup` |
 | `--refresh-lookup` | Ignore cached lookup results and search online again |
 | `--spotify-interval <MS>` | Least time between Spotify requests (default `1000`) |
 | `--user-agent <TEXT>` | User-Agent sent to the lookup services; MusicBrainz asks for a contact, as in `MyTool/1.0 ( contact-url-or-email )` (default from `$TRACKSPLITTER_USER_AGENT`, else `TrackSplitter/<version> (album lookup)`) |
@@ -57,9 +57,15 @@ files. (`tracksplitter repair`, its old name, still works.)
 tracksplitter metadata <files or folders...> -o <output folder>
 tracksplitter metadata <files or folders...> --in-place
 tracksplitter metadata <files or folders...> --json
-tracksplitter metadata --artist <artist> --album <album> --title <title> [--artwork <image>]
-tracksplitter metadata --artist <artist> --title <title> [--limit <n>]
+tracksplitter metadata --lookup --artist <artist> --album <album> --title <title> [--artwork <image>]
+tracksplitter metadata --lookup --artist <artist> --title <title> [--limit <n>]
+tracksplitter metadata <files...> --in-place --genre Pop --track-total "" --artwork cover.jpg
 ```
+
+`metadata` only uses what's already in the cache unless `--lookup` is given;
+then it also looks albums up online. (`--no-lookup`, the default, is still
+accepted. Splitting is the other way round: it looks up online unless given
+`--no-lookup`.)
 
 - `-o <folder>` writes updated copies, keeping the folder structure.
   `--in-place` edits the files themselves. With files, one of the two is
@@ -69,10 +75,21 @@ tracksplitter metadata --artist <artist> --title <title> [--limit <n>]
   one is larger. Title, artist and album are never changed, except for the
   artist spacing described under [Tags](#tags), or when given on the
   command line.
-- `--title`, `--artist`, `--album` and `--album-artist` give a track's tags.
-  With files, they replace each file's own, both for identifying the album
-  and in what is written. Without files, the track is looked up and its
-  metadata printed as JSON.
+- Any tag can be given on the command line, as in the [JSON](#json-output)
+  `tags`: `--title`, `--artist`, `--album`, `--album-artist`, `--track`,
+  `--track-total`, `--disc`, `--disc-total`, `--isrc`, `--date`, `--genre`,
+  `--copyright`, `--label` and `--barcode`. With files, they replace each
+  file's own: the names also for identifying the album, and every tag in what
+  is written. Without files, the track is looked up and its metadata printed
+  as JSON, with the given tags in place of what was found.
+- For a track with several artists, give `--artist` once per artist:
+  `--artist "Neko Hacker" --artist Rika` writes `Neko Hacker, Rika` as the
+  artist and each name in the ARTISTS tag.
+- An empty value removes the tag, as in `--genre ""`; `--artwork ""` removes
+  the cover.
+- With `--lookup`, only `--title`, `--artist`, `--album`, `--album-artist`
+  and, without files, `--artwork` can be given, and not empty: they're what
+  the album is found by.
 - Without `--album`, the albums with the track are listed instead, to pick
   one from: give `--title` and `--artist` (or `--album-artist`), then look
   the track up again with the chosen album. See
@@ -80,13 +97,14 @@ tracksplitter metadata --artist <artist> --title <title> [--limit <n>]
 - `--artwork <image>` gives the album's cover. It identifies the album the
   same way a file's embedded cover does. Without files, the JSON gives it as
   the track's artwork when the album's cover isn't in the cache, such as with
-  `--no-lookup`. With files, it replaces each file's cover; this needs
-  `--no-lookup`. It's embedded exactly as given, without scaling
+  without `--lookup`. With files, it replaces each file's cover (not with
+  `--lookup`). It's embedded exactly as given, without scaling
   (`--artwork-max-size` doesn't apply), so give it at the size you want. The
   image is never copied into the cache.
 - `--json` prints each file's metadata as JSON (see [JSON output](#json-output)).
 - `-n` shows what would change without writing anything.
-- `--no-lookup` uses only what's already in the cache, without going online.
+- `--lookup` also looks albums up online; `--refresh-lookup` (which needs
+  `--lookup`) ignores what's cached.
 - Each file's audio is decoded with ffmpeg to check it isn't damaged or
   copy-protected, and has no [dropouts](#dropouts). Files that fail are
   flagged in the summary with ffmpeg's error. `--no-decode-check` skips this,
@@ -134,10 +152,14 @@ track of that title by that artist, as [JSON](#json-output):
   its artists matches. Each album is listed once, iTunes first, up to
   `--limit` albums (10 by default).
 - The search is cached for 30 days, so asking again costs nothing.
-  `--no-lookup` lists only what's cached from an earlier search.
-- `--artwork` can't be used, since covers aren't downloaded to compare.
+  Without `--lookup`, only what's cached from an earlier search is listed.
+- Other tags given (such as `--genre`) replace each listed album's, as for a
+  track looked up with `--album`; the title and artists stay as each album
+  has them, to tell them apart. `--artwork` replaces each album's cover
+  address with the given image's path (`--artwork ""` leaves it out). Covers
+  aren't compared, so the image doesn't narrow the list.
 
-Exit code 1 when no album has the track, unless `--no-lookup` was used.
+With `--lookup`, exit code 1 when no album has the track.
 
 ### JSON output
 
@@ -221,10 +243,11 @@ Exit code 1 with `metadata`:
 - a path doesn't exist, or a file given directly isn't .m4a, .mp3 or .flac
 - no audio files are found
 - a file's tags can't be read or written, or a copy can't be made
-- neither files nor `--title`, `--artist`, `--album` or `--album-artist` are
-  given, or files are given without `-o`, `--in-place` or `--json`
-- a track given on the command line isn't identified, or without `--album`
-  no album has it, unless `--no-lookup` was used (the JSON is still printed)
+- neither files nor tags are given, files are given without `-o`,
+  `--in-place` or `--json`, a tag's value is invalid (such as `--track x`), or
+  tags other than the names are given with `--lookup`
+- with `--lookup`, a track given on the command line isn't identified, or
+  without `--album` no album has it (the JSON is still printed)
 
 If the process is stopped from outside, the usual codes apply, for example
 130 after Ctrl-C.

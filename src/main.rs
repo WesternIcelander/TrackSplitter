@@ -153,6 +153,13 @@ struct SplitArgs {
     #[arg(long, default_value = "ffmpeg")]
     ffmpeg: PathBuf,
 
+    /// Don't look up albums online. By default each album is identified
+    /// (iTunes, Deezer, MusicBrainz, Spotify) using its artwork, to add
+    /// track/disc numbers, release date, genre, etc. and the full-size cover.
+    /// Results are cached and shared between runs.
+    #[arg(long, conflicts_with = "refresh_lookup")]
+    no_lookup: bool,
+
     #[command(flatten)]
     common: Common,
 }
@@ -169,12 +176,9 @@ struct Common {
     #[arg(long, value_name = "PX", default_value_t = 1400)]
     artwork_max_size: u32,
 
-    /// Don't look up albums online. When splitting, album lookup is skipped
-    /// entirely; the metadata command still uses what's in the cache. By default each album
-    /// is identified (iTunes, Deezer, MusicBrainz, Spotify) using its artwork,
-    /// to add track/disc numbers, release date, genre, etc. and the full-size
-    /// cover. Results are cached and shared between runs.
-    #[arg(long, conflicts_with = "refresh_lookup")]
+    /// No online lookup: set from split's --no-lookup, or the metadata
+    /// command's default (it looks up only with --lookup).
+    #[arg(skip)]
     no_lookup: bool,
 
     /// Ignore cached lookup results and search online again
@@ -340,7 +344,8 @@ pub(crate) fn dropout_message(gaps: &[silence::Gap]) -> String {
     )
 }
 
-fn run(cli: SplitArgs) -> Result<(), String> {
+fn run(mut cli: SplitArgs) -> Result<(), String> {
+    cli.common.no_lookup = cli.no_lookup;
     let json = cli.json.clone().ok_or("no .media.json file given")?;
     let text = std::fs::read_to_string(&json).map_err(|e| format!("cannot read {}: {e}", json.display()))?;
     let rec: Recording =

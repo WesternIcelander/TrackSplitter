@@ -53,30 +53,82 @@ pub struct MetadataArgs {
     #[arg(long)]
     json: bool,
 
+    /// Look up albums online (iTunes, Deezer, MusicBrainz, Spotify). By
+    /// default only the cache is used.
+    #[arg(long, overrides_with = "no_lookup")]
+    lookup: bool,
+
+    /// Use only the cache, not online lookup (the default)
+    #[arg(long, overrides_with = "lookup")]
+    no_lookup: bool,
+
     /// The track's title. With files, it replaces each file's own title, for
-    /// the lookup and in what is written.
-    #[arg(long)]
+    /// the lookup and in what is written. An empty value ("") removes the
+    /// tag; likewise for every tag below.
+    #[arg(long, value_name = "TEXT")]
     title: Option<String>,
 
-    /// The track's artist, like --title
-    #[arg(long)]
-    artist: Option<String>,
+    /// The track's artist, like --title. Give it once per artist for a
+    /// track with several: ARTISTS gets each, ARTIST all of them joined by
+    /// ", ".
+    #[arg(long, value_name = "TEXT")]
+    artist: Vec<String>,
 
     /// The track's album, like --title
-    #[arg(long)]
+    #[arg(long, value_name = "TEXT")]
     album: Option<String>,
 
     /// The album's artist, like --title
-    #[arg(long)]
+    #[arg(long, value_name = "TEXT")]
     album_artist: Option<String>,
+
+    /// Track number. This and the tags below can't be used with --lookup.
+    #[arg(long, value_name = "N")]
+    track: Option<String>,
+
+    /// Number of tracks on the disc
+    #[arg(long, value_name = "N")]
+    track_total: Option<String>,
+
+    /// Disc number
+    #[arg(long, value_name = "N")]
+    disc: Option<String>,
+
+    /// Number of discs
+    #[arg(long, value_name = "N")]
+    disc_total: Option<String>,
+
+    /// The recording's ISRC
+    #[arg(long, value_name = "TEXT")]
+    isrc: Option<String>,
+
+    /// Release date, e.g. 2020-01-31 or 2020
+    #[arg(long, value_name = "TEXT")]
+    date: Option<String>,
+
+    #[arg(long, value_name = "TEXT")]
+    genre: Option<String>,
+
+    /// Copyright line
+    #[arg(long, value_name = "TEXT")]
+    copyright: Option<String>,
+
+    /// Record label
+    #[arg(long, value_name = "TEXT")]
+    label: Option<String>,
+
+    /// The album's UPC or EAN
+    #[arg(long, value_name = "TEXT")]
+    barcode: Option<String>,
 
     /// A cover image of the track's album, used to identify it. Without
     /// files, it's the track's artwork in the JSON when the album's cover
-    /// isn't in the cache. With files (needs --no-lookup), it replaces each
+    /// isn't in the cache. With files (not with --lookup), it replaces each
     /// file's cover, embedded as it is (--artwork-max-size doesn't apply).
-    /// The image isn't copied into the cache.
-    #[arg(long, value_name = "IMAGE", conflicts_with = "no_artwork")]
-    artwork: Option<PathBuf>,
+    /// The image isn't copied into the cache. An empty value ("") removes
+    /// the files' covers.
+    #[arg(long, value_name = "IMAGE", conflicts_with = "no_artwork", value_parser = clap::value_parser!(std::ffi::OsString))]
+    artwork: Option<std::ffi::OsString>,
 
     /// Without --album, list at most this many of the albums with the track
     #[arg(long, value_name = "N", default_value_t = 10)]
@@ -161,6 +213,9 @@ enum Change {
     Artists(Vec<String>),
     Track(Option<u32>, Option<u32>),
     Disc(Option<u32>, Option<u32>),
+    /// Remove a tag given as "": a text tag's key, "artists", "track",
+    /// "track_total", "disc", "disc_total", or "cover".
+    Remove(&'static str),
 }
 
 impl Change {
@@ -172,12 +227,8 @@ impl Change {
             (None, None) => "-".into(),
         };
         match self {
-            Change::Text(k, _) => match *k {
-                "album_artist" => "album artist".into(),
-                "isrc" => "ISRC".into(),
-                "publisher" => "label".into(),
-                k => k.to_string(),
-            },
+            Change::Text(k, _) => tag_name(k).into(),
+            Change::Remove(k) => format!("removed {}", tag_name(k)),
             Change::Artists(names) => format!("artists ({})", names.join("; ")),
             Change::Track(n, t) => format!("track {}", pair((n, t))),
             Change::Disc(n, t) => format!("disc {}", pair((n, t))),
@@ -185,19 +236,135 @@ impl Change {
     }
 }
 
+/// A tag's name in what the summary says was changed.
+fn tag_name(key: &str) -> &str {
+    match key {
+        "album_artist" => "album artist",
+        "isrc" => "ISRC",
+        "publisher" => "label",
+        "track" => "track number",
+        "track_total" => "track total",
+        "disc" => "disc number",
+        "disc_total" => "disc total",
+        k => k,
+    }
+}
+
+/// The option that gives a tag, by the key `build_tags` uses.
+fn flag(key: &str) -> String {
+    format!("--{}", if key == "publisher" { "label" } else { key }.replace('_', "-"))
+}
+
+/// The tags lookups use to find a track's album.
+const LOOKUP_KEYS: [&str; 4] = ["title", "artist", "album", "album_artist"];
+
+/// The tags given on the command line. An empty value removes the tag.
+#[derive(Debug, Default)]
+struct Given {
+    /// Text tags by the key `build_tags` uses, the artist list joined by ", ".
+    text: Vec<(&'static str, String)>,
+    /// Each artist given, when --artist is.
+    artists: Option<Vec<String>>,
+    /// Track and disc numbers and totals; None removes.
+    numbers: Vec<(&'static str, Option<u32>)>,
+    /// The image given with --artwork; Some(None) removes the cover.
+    artwork: Option<Option<PathBuf>>,
+}
+
+impl Given {
+    fn is_empty(&self) -> bool {
+        self.text.is_empty() && self.numbers.is_empty() && self.artwork.is_none()
+    }
+
+    /// A text tag's given value.
+    fn get(&self, key: &str) -> Option<&str> {
+        self.text.iter().find(|(k, _)| *k == key).map(|(_, v)| v.as_str())
+    }
+
+    fn number(&self, key: &str) -> Option<Option<u32>> {
+        self.numbers.iter().find(|(k, _)| *k == key).map(|(_, n)| *n)
+    }
+
+    /// Why these tags can't be used with --lookup, if they can't: only the
+    /// names that find the album can, and a cover to identify it by.
+    fn lookup_conflict(&self, with_files: bool) -> Option<String> {
+        for (k, v) in &self.text {
+            if !LOOKUP_KEYS.contains(k) {
+                return Some(format!("{} can't be used with --lookup", flag(k)));
+            }
+            if v.is_empty() {
+                return Some(format!("an empty {} (which removes the tag) can't be used with --lookup", flag(k)));
+            }
+        }
+        if let Some((k, _)) = self.numbers.first() {
+            return Some(format!("{} can't be used with --lookup", flag(k)));
+        }
+        match &self.artwork {
+            Some(None) => Some("an empty --artwork (which removes the cover) can't be used with --lookup".into()),
+            Some(Some(_)) if with_files => Some("--artwork with files can't be used with --lookup".into()),
+            _ => None,
+        }
+    }
+}
+
 impl MetadataArgs {
-    /// The tags given on the command line, by the key `build_tags` uses.
-    fn known_tags(&self) -> Vec<(&'static str, String)> {
-        [
-            ("title", &self.title),
-            ("artist", &self.artist),
+    /// Settle what the options mean together: the metadata command only
+    /// looks up online with --lookup.
+    fn resolve(&mut self) {
+        self.common.no_lookup = !self.lookup;
+    }
+
+    /// The tags given on the command line.
+    fn given(&self) -> Result<Given, String> {
+        let mut g = Given::default();
+        let trim = |v: &Option<String>| v.as_deref().map(|v| v.trim().to_string());
+        if let Some(v) = trim(&self.title) {
+            g.text.push(("title", v));
+        }
+        if !self.artist.is_empty() {
+            let names: Vec<String> = self.artist.iter().map(|a| a.trim().to_string()).collect();
+            let empty = names.iter().filter(|n| n.is_empty()).count();
+            if empty == names.len() {
+                g.text.push(("artist", String::new()));
+                g.artists = Some(Vec::new());
+            } else if empty > 0 {
+                return Err("an empty --artist removes the artist, so it can't be given with other artists".into());
+            } else {
+                g.text.push(("artist", names.join(", ")));
+                g.artists = Some(names);
+            }
+        }
+        for (k, v) in [
             ("album", &self.album),
             ("album_artist", &self.album_artist),
-        ]
-        .into_iter()
-        .filter_map(|(k, v)| Some((k, v.as_deref()?.trim().to_string())))
-        .filter(|(_, v)| !v.is_empty())
-        .collect()
+            ("isrc", &self.isrc),
+            ("date", &self.date),
+            ("genre", &self.genre),
+            ("copyright", &self.copyright),
+            ("publisher", &self.label),
+            ("barcode", &self.barcode),
+        ] {
+            if let Some(v) = trim(v) {
+                g.text.push((k, v));
+            }
+        }
+        for (k, v) in [
+            ("track", &self.track),
+            ("track_total", &self.track_total),
+            ("disc", &self.disc),
+            ("disc_total", &self.disc_total),
+        ] {
+            let Some(v) = trim(v) else { continue };
+            let n = match v.as_str() {
+                "" => None,
+                v => Some(v.parse::<u32>().ok().filter(|&n| n > 0).ok_or_else(|| {
+                    format!("{} needs a number from 1 up (or \"\" to remove it), not {v:?}", flag(k))
+                })?),
+            };
+            g.numbers.push((k, n));
+        }
+        g.artwork = self.artwork.as_ref().map(|a| Some(PathBuf::from(a)).filter(|p| !p.as_os_str().is_empty()));
+        Ok(g)
     }
 }
 
@@ -215,24 +382,30 @@ fn open_fetcher(common: &Common, report: &mut Report) -> Option<Fetcher> {
     }
 }
 
-pub fn run(args: MetadataArgs) -> Result<(), String> {
-    let known = args.known_tags();
+pub fn run(mut args: MetadataArgs) -> Result<(), String> {
+    args.resolve();
+    if args.common.refresh_lookup && !args.lookup {
+        return Err("--refresh-lookup needs --lookup".into());
+    }
+    let given = args.given()?;
+    if args.lookup {
+        if let Some(e) = given.lookup_conflict(!args.paths.is_empty()) {
+            return Err(e);
+        }
+    }
     let writing = args.output.is_some() || args.in_place;
     if args.paths.is_empty() {
-        if known.is_empty() && args.artwork.is_none() {
-            return Err("give audio files or folders, or a track's --title, --artist and --album to look up".into());
+        if given.is_empty() {
+            return Err("give audio files or folders, or a track's tags (--title, --artist, --album, ...)".into());
         }
         if writing {
             return Err("--output and --in-place need audio files or folders".into());
         }
         crate::set_json_output(true);
         if args.album.is_none() {
-            return search_known(&args);
+            return search_known(&args, &given);
         }
-        return look_up_known(&args, &known);
-    }
-    if args.artwork.is_some() && !args.common.no_lookup {
-        return Err("--artwork with files needs --no-lookup".into());
+        return look_up_known(&args, &given);
     }
     if !writing && !args.json {
         return Err("give --output or --in-place, or --json to print metadata without changing files".into());
@@ -251,10 +424,11 @@ pub fn run(args: MetadataArgs) -> Result<(), String> {
     // The given cover replaces each file's own: for identifying the album,
     // and as what is embedded. It's embedded exactly as given, unscaled, so
     // the result doesn't depend on TrackSplitter's image encoder.
-    let given = match &args.artwork {
-        Some(path) => Some(read_given_art(path)?),
-        None => None,
+    let given_art = match &given.artwork {
+        Some(Some(path)) => Some(read_given_art(path)?),
+        _ => None,
     };
+    let remove_cover = matches!(given.artwork, Some(None));
 
     // Without online lookup (or in a dry run), the cache is still used.
     let offline = common.no_lookup || common.dry_run;
@@ -284,8 +458,8 @@ pub fn run(args: MetadataArgs) -> Result<(), String> {
                 continue;
             }
         };
-        let original = apply_known(&mut info, &known);
-        let own_cover = match &given {
+        let original = apply_known(&mut info, &given);
+        let own_cover = match &given_art {
             Some((bytes, _)) => info.cover.replace(bytes.clone()),
             None => None,
         };
@@ -344,14 +518,14 @@ pub fn run(args: MetadataArgs) -> Result<(), String> {
         let entry = entry_for(&info);
         let artists = crate::artists_for(fetcher.as_mut(), &info.artist, track, !offline);
         let mut changes = plan(&info, &build_tags(&entry, album, track), &artists, args.overwrite_tags);
-        force_known(&mut changes, &known, &original);
+        force_given(&mut changes, &info, &given, &original, &artists);
 
         // Cover: add one if the file has none; with --overwrite-tags, replace
         // it with a larger one.
         let mut cover: Option<(PathBuf, u32)> = None;
         // The given cover, unless the file already has exactly that.
-        let given_cover = given.as_ref().map(|(bytes, _)| bytes).filter(|b| own_cover.as_ref() != Some(*b));
-        if !common.no_artwork && given.is_none() {
+        let given_cover = given_art.as_ref().map(|(bytes, _)| bytes).filter(|b| own_cover.as_ref() != Some(*b));
+        if !common.no_artwork && given.artwork.is_none() {
             let cached = album.zip(fetcher.as_ref()).and_then(|(a, f)| f.cache().artwork_path(a));
             if let Some(full) = cached {
                 // The size it will have once scaled to --artwork-max-size.
@@ -434,8 +608,9 @@ pub fn run(args: MetadataArgs) -> Result<(), String> {
             path: Some(label.clone()),
             output: copying.then(|| dest.display().to_string()),
             tags: Some(final_tags(&info, &changes)),
-            artwork: match &given {
+            artwork: match &given_art {
                 Some((_, shown)) => Some(shown.clone()),
+                None if remove_cover => None,
                 None => artwork_json(common, fetcher.as_ref(), album),
             },
             album: album.zip(matched).map(|(a, m)| AlbumJson::new(a, m)),
@@ -681,8 +856,8 @@ impl Identifier {
 /// Look up the track given by --title, --artist, --album and --album-artist,
 /// and print its metadata as JSON. An error when the album isn't identified,
 /// unless only the cache was to be used (--no-lookup).
-fn look_up_known(args: &MetadataArgs, known: &[(&'static str, String)]) -> Result<(), String> {
-    let (record, notices) = known_record(args, known)?;
+fn look_up_known(args: &MetadataArgs, given: &Given) -> Result<(), String> {
+    let (record, notices) = known_record(args, given)?;
     let found = record.album.is_some();
     print_json(&[record], &notices);
     if found || args.common.no_lookup {
@@ -693,19 +868,19 @@ fn look_up_known(args: &MetadataArgs, known: &[(&'static str, String)]) -> Resul
 }
 
 /// The metadata of the track given on the command line, and any notices.
-fn known_record(args: &MetadataArgs, known: &[(&'static str, String)]) -> Result<(TrackJson, Vec<String>), String> {
+fn known_record(args: &MetadataArgs, given: &Given) -> Result<(TrackJson, Vec<String>), String> {
     let common = &args.common;
     let mut info = FileInfo::default();
-    apply_known(&mut info, known);
+    let original = apply_known(&mut info, given);
     // The given cover is only read: it identifies the album like a file's
     // embedded cover, and is never copied into the cache.
-    let given_art = match &args.artwork {
-        Some(path) => {
+    let given_art = match &given.artwork {
+        Some(Some(path)) => {
             let (bytes, shown) = read_given_art(path)?;
             info.cover = Some(bytes);
             Some(shown)
         }
-        None => None,
+        _ => None,
     };
     let mut report = Report::default();
     let offline = common.no_lookup || common.dry_run;
@@ -733,10 +908,15 @@ fn known_record(args: &MetadataArgs, known: &[(&'static str, String)]) -> Result
         warnings.push(format!("not found in the track list of {} - {} ({})", a.artist, a.title, a.source));
     }
     let artists = crate::artists_for(fetcher.as_mut(), &info.artist, track, !offline);
-    let changes = plan(&info, &build_tags(&entry_for(&info), album, track), &artists, false);
+    let mut changes = plan(&info, &build_tags(&entry_for(&info), album, track), &artists, false);
+    force_given(&mut changes, &info, given, &original, &artists);
+    let artwork = match given.artwork {
+        Some(None) => None,
+        _ => artwork_json(common, fetcher.as_ref(), album).or(given_art),
+    };
     let record = TrackJson {
         tags: Some(final_tags(&info, &changes)),
-        artwork: artwork_json(common, fetcher.as_ref(), album).or(given_art),
+        artwork,
         album: album.zip(matched).map(|(a, m)| AlbumJson::new(a, m)),
         warnings,
         ..TrackJson::default()
@@ -748,8 +928,8 @@ fn known_record(args: &MetadataArgs, known: &[(&'static str, String)]) -> Result
 /// List the albums with the track given by --artist (or --album-artist) and
 /// --title, as JSON, from search results alone. An error when there are none,
 /// unless only the cache was to be used (--no-lookup).
-fn search_known(args: &MetadataArgs) -> Result<(), String> {
-    let (records, notices) = search_records(args)?;
+fn search_known(args: &MetadataArgs, given: &Given) -> Result<(), String> {
+    let (records, notices) = search_records(args, given)?;
     let found = !records.is_empty();
     print_json(&records, &notices);
     if found || args.common.no_lookup {
@@ -760,15 +940,16 @@ fn search_known(args: &MetadataArgs) -> Result<(), String> {
 }
 
 /// The albums with the track given on the command line, and any notices.
-fn search_records(args: &MetadataArgs) -> Result<(Vec<TrackJson>, Vec<String>), String> {
-    let field = |v: &Option<String>| v.as_deref().unwrap_or("").trim().to_string();
-    let (artist, album_artist, title) = (field(&args.artist), field(&args.album_artist), field(&args.title));
+fn search_records(args: &MetadataArgs, given: &Given) -> Result<(Vec<TrackJson>, Vec<String>), String> {
+    let field = |k: &str| given.get(k).unwrap_or("").to_string();
+    let (artist, album_artist, title) = (field("artist"), field("album_artist"), field("title"));
     if title.is_empty() || (artist.is_empty() && album_artist.is_empty()) {
         return Err("without --album, give --title and --artist to list the albums with the track".into());
     }
-    if args.artwork.is_some() {
-        return Err("--artwork needs --album".into());
-    }
+    let given_art = match &given.artwork {
+        Some(Some(path)) => Some(read_given_art(path)?.1),
+        _ => None,
+    };
     let common = &args.common;
     let mut report = Report::default();
     let Some(mut fetcher) = open_fetcher(common, &mut report) else {
@@ -787,7 +968,15 @@ fn search_records(args: &MetadataArgs) -> Result<(Vec<TrackJson>, Vec<String>), 
         matches
     };
     crate::spotify_notice(Some(&fetcher), &mut report);
-    let records = matches.iter().take(args.limit).map(|m| match_record(m, common.no_artwork)).collect();
+    let records = matches
+        .iter()
+        .take(args.limit)
+        .map(|m| {
+            let mut r = match_record(m, common.no_artwork);
+            overlay_given(&mut r, given, given_art.as_deref());
+            r
+        })
+        .collect();
     Ok((records, report.notices))
 }
 
@@ -826,6 +1015,40 @@ fn match_record(m: &cache::TrackMatch, no_artwork: bool) -> TrackJson {
     }
 }
 
+/// Put the tags given on the command line in place of a listed album's, as
+/// for a track looked up with --album. The names searched for are left as
+/// each album has them, to tell the albums apart.
+fn overlay_given(r: &mut TrackJson, given: &Given, given_art: Option<&str>) {
+    let Some(tags) = r.tags.as_mut() else { return };
+    let text = |v: &str| Some(v.to_string()).filter(|v| !v.is_empty());
+    for (k, v) in &given.text {
+        let field = match *k {
+            "isrc" => &mut tags.isrc,
+            "date" => &mut tags.date,
+            "genre" => &mut tags.genre,
+            "copyright" => &mut tags.copyright,
+            "publisher" => &mut tags.label,
+            "barcode" => &mut tags.barcode,
+            _ => continue,
+        };
+        *field = text(v);
+    }
+    for (k, n) in &given.numbers {
+        let field = match *k {
+            "track" => &mut tags.track,
+            "track_total" => &mut tags.track_total,
+            "disc" => &mut tags.disc,
+            _ => &mut tags.disc_total,
+        };
+        *field = *n;
+    }
+    match &given.artwork {
+        Some(None) => r.artwork = None,
+        Some(Some(_)) => r.artwork = given_art.map(str::to_string),
+        None => {}
+    }
+}
+
 /// The image given with --artwork, and its full path for the JSON.
 fn read_given_art(path: &Path) -> Result<(Vec<u8>, String), String> {
     let bytes = std::fs::read(path).map_err(|e| format!("cannot read {}: {e}", path.display()))?;
@@ -852,33 +1075,102 @@ fn entry_for(info: &FileInfo) -> Entry {
 }
 
 /// Replace the file's own title, artist, album and album artist with the ones
-/// given on the command line. Returns the file's own values of those, in the
-/// same order.
-fn apply_known(info: &mut FileInfo, known: &[(&'static str, String)]) -> Vec<String> {
-    let mut original = Vec::new();
-    for (k, v) in known {
+/// given on the command line, so lookups use them. Returns the file's own
+/// values of those.
+fn apply_known(info: &mut FileInfo, given: &Given) -> HashMap<&'static str, String> {
+    let mut original = HashMap::new();
+    for (k, v) in &given.text {
         let field = match *k {
             "title" => &mut info.title,
             "artist" => &mut info.artist,
             "album" => &mut info.album,
-            _ => &mut info.album_artist,
+            "album_artist" => &mut info.album_artist,
+            _ => continue,
         };
-        original.push(std::mem::replace(field, v.clone()));
+        original.insert(*k, std::mem::replace(field, v.clone()));
         if *k == "album_artist" {
-            info.text.insert("album_artist", v.clone());
+            if v.is_empty() {
+                info.text.remove("album_artist");
+            } else {
+                info.text.insert("album_artist", v.clone());
+            }
         }
     }
     original
 }
 
-/// Write the tags given on the command line where the file's own differ,
-/// unless `plan` already changes them (spacing an artist list).
-fn force_known(changes: &mut Vec<Change>, known: &[(&'static str, String)], original: &[String]) {
-    for ((k, v), was) in known.iter().zip(original) {
-        let planned = changes.iter().any(|c| matches!(c, Change::Text(ck, _) if ck == k));
-        if !planned && v != was {
-            changes.push(Change::Text(k, v.clone()));
+/// Make the tags given on the command line what's written, in place of any
+/// planned change to them: set where the file's own differ, removed where
+/// given as "". `original` holds the file's own names that `apply_known`
+/// replaced; `artists` is the ARTISTS list found for the given artist.
+fn force_given(
+    changes: &mut Vec<Change>,
+    info: &FileInfo,
+    given: &Given,
+    original: &HashMap<&'static str, String>,
+    artists: &[String],
+) {
+    for (k, v) in &given.text {
+        let was = original.get(k).or_else(|| info.text.get(k)).map_or("", String::as_str);
+        // Artist lists get the usual space after their commas.
+        let v = if matches!(*k, "artist" | "album_artist") { cache::space_commas(v) } else { v.clone() };
+        changes.retain(|c| !matches!(c, Change::Text(ck, _) | Change::Remove(ck) if ck == k));
+        if v.is_empty() {
+            if !was.is_empty() {
+                changes.push(Change::Remove(k));
+            }
+        } else if v != was {
+            changes.push(Change::Text(k, v));
         }
+    }
+
+    if let Some(names) = &given.artists {
+        // Several artists given are the list; one is split as usual.
+        let want = match names.len() {
+            0 => Vec::new(),
+            1 => artists.to_vec(),
+            _ => names.clone(),
+        };
+        changes.retain(|c| !matches!(c, Change::Artists(_) | Change::Remove("artists")));
+        if want.is_empty() {
+            if !info.artists.is_empty() {
+                changes.push(Change::Remove("artists"));
+            }
+        } else if want != info.artists {
+            changes.push(Change::Artists(want));
+        }
+    }
+
+    for (is_track, n_key, t_key) in [(true, "track", "track_total"), (false, "disc", "disc_total")] {
+        let (n, t) = (given.number(n_key), given.number(t_key));
+        if n.is_none() && t.is_none() {
+            continue;
+        }
+        let ours = |c: &Change| match c {
+            Change::Track(n, t) if is_track => Some((*n, *t)),
+            Change::Disc(n, t) if !is_track => Some((*n, *t)),
+            _ => None,
+        };
+        let cur = if is_track { info.track } else { info.disc };
+        let planned = changes.iter().find_map(ours).unwrap_or(cur);
+        let want = (n.unwrap_or(planned.0), t.unwrap_or(planned.1));
+        changes.retain(|c| ours(c).is_none() && !matches!(c, Change::Remove(k) if *k == n_key || *k == t_key));
+        if want == cur {
+            continue;
+        }
+        if want.0.is_some() || want.1.is_some() {
+            changes.push(if is_track { Change::Track(want.0, want.1) } else { Change::Disc(want.0, want.1) });
+        }
+        if want.0.is_none() && cur.0.is_some() {
+            changes.push(Change::Remove(n_key));
+        }
+        if want.1.is_none() && cur.1.is_some() {
+            changes.push(Change::Remove(t_key));
+        }
+    }
+
+    if matches!(given.artwork, Some(None)) && info.cover.is_some() {
+        changes.push(Change::Remove("cover"));
     }
 }
 
@@ -1002,6 +1294,17 @@ fn final_tags(info: &FileInfo, changes: &[Change]) -> TagsJson {
             Change::Artists(names) => artists = names.clone(),
             Change::Track(n, t) => track = (*n, *t),
             Change::Disc(n, t) => disc = (*n, *t),
+            Change::Remove(k) => match *k {
+                "track" => track.0 = None,
+                "track_total" => track.1 = None,
+                "disc" => disc.0 = None,
+                "disc_total" => disc.1 = None,
+                "artists" => artists.clear(),
+                "cover" => {}
+                k => {
+                    text.remove(k);
+                }
+            },
         }
     }
     let mut get = |k: &str| text.remove(k);
@@ -1321,6 +1624,27 @@ fn write_tags(
                         tag.set_disk_total(*t);
                     }
                 }
+                Change::Remove(k) => match *k {
+                    "track" => tag.remove_track(),
+                    "track_total" => tag.remove_track_total(),
+                    "disc" => tag.remove_disk(),
+                    "disc_total" => tag.remove_disk_total(),
+                    "artists" => tag.remove_key(ItemKey::TrackArtists),
+                    "cover" => {
+                        while !tag.pictures().is_empty() {
+                            tag.remove_picture(0);
+                        }
+                    }
+                    k => {
+                        if let Some(ik) = item_key(k) {
+                            tag.remove_key(ik);
+                        }
+                        if k == "publisher" {
+                            // ID3's TPUB is read back as Publisher.
+                            tag.remove_key(ItemKey::Publisher);
+                        }
+                    }
+                },
             }
         }
         if let Some(p) = &picture {
@@ -1496,7 +1820,9 @@ mod tests {
 
     fn args(a: &[&str]) -> MetadataArgs {
         use clap::Parser as _;
-        Parsed::try_parse_from(std::iter::once("metadata").chain(a.iter().copied())).unwrap().args
+        let mut args = Parsed::try_parse_from(std::iter::once("metadata").chain(a.iter().copied())).unwrap().args;
+        args.resolve();
+        args
     }
 
     fn temp_dir(name: &str) -> PathBuf {
@@ -1542,25 +1868,114 @@ mod tests {
         i.artist = "A, B".into();
         i.album = "Album".into();
         i.album_artist = "Them".into();
-        let known = vec![("title", "New".to_string()), ("artist", "A,B".to_string()), ("album_artist", "Us".to_string())];
-        let original = apply_known(&mut i, &known);
-        assert_eq!(original, ["Old", "A, B", "Them"]);
+        let a = args(&["--title", "New", "--artist", "A,B", "--album-artist", "Us"]);
+        let given = a.given().unwrap();
+        let original = apply_known(&mut i, &given);
+        assert_eq!(original.len(), 3);
+        assert_eq!((original["title"].as_str(), original["album_artist"].as_str()), ("Old", "Them"));
         let mut c = plan(&i, &build_tags(&entry_for(&i), None, None), &[], false);
-        force_known(&mut c, &known, &original);
+        force_given(&mut c, &i, &given, &original, &[]);
         assert_eq!(
             c,
-            vec![
-                Change::Text("artist", "A, B".into()),
-                Change::Text("title", "New".into()),
-                Change::Text("album_artist", "Us".into()),
-            ],
-            "the artist is spaced as usual, which leaves it as the file had it"
+            vec![Change::Text("title", "New".into()), Change::Text("album_artist", "Us".into())],
+            "the artist, spaced as usual, is what the file has"
         );
         let tags = final_tags(&i, &c);
         assert_eq!(
             (tags.title.as_deref(), tags.artist.as_deref(), tags.album.as_deref(), tags.album_artist.as_deref()),
-            (Some("New"), Some("A, B"), Some("Album"), Some("Us"))
+            (Some("New"), Some("A,B"), Some("Album"), Some("Us"))
         );
+    }
+
+    #[test]
+    fn every_tag_can_be_given_and_empty_removes_it() {
+        let mut i = info(
+            &[("genre", "Mine"), ("date", "1999"), ("isrc", "OLD"), ("publisher", "Old Label")],
+            (Some(3), Some(9)),
+        );
+        i.disc = (Some(1), Some(2));
+        i.artist = "Solo".into();
+        i.artists = vec!["Solo".into()];
+        i.cover = Some(vec![1]);
+        let a = args(&[
+            "--artist", "A", "--artist", "B, C", "--genre", "", "--date", "2020-01-02", "--label", "New Label",
+            "--barcode", "123", "--track", "4", "--track-total", "", "--disc-total", "3", "--artwork", "",
+        ]);
+        let given = a.given().unwrap();
+        assert_eq!(given.get("artist"), Some("A, B, C"));
+        let original = apply_known(&mut i, &given);
+        // What the cache would have filled in, which the given tags replace.
+        let mut c = vec![Change::Text("date", "2000".into()), Change::Track(Some(3), Some(10))];
+        force_given(&mut c, &i, &given, &original, &[]);
+        assert_eq!(
+            c,
+            vec![
+                Change::Text("artist", "A, B, C".into()),
+                Change::Text("date", "2020-01-02".into()),
+                Change::Remove("genre"),
+                Change::Text("publisher", "New Label".into()),
+                Change::Text("barcode", "123".into()),
+                Change::Artists(vec!["A".into(), "B, C".into()]),
+                Change::Track(Some(4), None),
+                Change::Remove("track_total"),
+                Change::Disc(Some(1), Some(3)),
+                Change::Remove("cover"),
+            ]
+        );
+        let describe: Vec<String> = c.iter().map(Change::describe).collect();
+        assert!(describe.contains(&"removed track total".to_string()), "{describe:?}");
+        let tags = final_tags(&i, &c);
+        assert_eq!(
+            tags,
+            TagsJson {
+                artist: Some("A, B, C".into()),
+                artists: vec!["A".into(), "B, C".into()],
+                track: Some(4),
+                disc: Some(1),
+                disc_total: Some(3),
+                isrc: Some("OLD".into()),
+                date: Some("2020-01-02".into()),
+                label: Some("New Label".into()),
+                barcode: Some("123".into()),
+                ..TagsJson::default()
+            }
+        );
+
+        // Removing the artist removes the list too; a value the file already
+        // has is no change.
+        let a = args(&["--artist", "", "--isrc", "OLD"]);
+        let given = a.given().unwrap();
+        let original = apply_known(&mut i, &given);
+        let mut c = Vec::new();
+        force_given(&mut c, &i, &given, &original, &[]);
+        assert_eq!(c, vec![Change::Remove("artist"), Change::Remove("artists")]);
+
+        let err = |a: &[&str]| args(a).given().unwrap_err();
+        assert!(err(&["--track", "x"]).contains("--track needs a number"));
+        assert!(err(&["--disc", "0"]).contains("--disc needs a number"));
+        assert!(err(&["--artist", "A", "--artist", ""]).contains("empty --artist"));
+    }
+
+    #[test]
+    fn only_names_and_artwork_can_be_given_with_lookup() {
+        let conflict = |a: &[&str], files| args(a).given().unwrap().lookup_conflict(files);
+        assert_eq!(conflict(&["--title", "T", "--artist", "A", "--artist", "B", "--album", "X"], true), None);
+        assert_eq!(conflict(&["--title", "T", "--artwork", "a.png"], false), None);
+        assert!(conflict(&["--genre", "Pop"], false).unwrap().contains("--genre can't"));
+        assert!(conflict(&["--label", "L"], false).unwrap().contains("--label can't"));
+        assert!(conflict(&["--disc-total", "2"], false).unwrap().contains("--disc-total can't"));
+        assert!(conflict(&["--title", ""], false).unwrap().contains("empty --title"));
+        assert!(conflict(&["--artwork", ""], false).unwrap().contains("empty --artwork"));
+        assert!(conflict(&["--artwork", "a.png"], true).unwrap().contains("with files"));
+    }
+
+    #[test]
+    fn looks_up_online_only_with_lookup() {
+        let a = args(&[]);
+        assert!(a.common.no_lookup, "the metadata command only reads the cache by default");
+        assert!(!args(&["--lookup"]).common.no_lookup);
+        assert!(args(&["--lookup", "--no-lookup"]).common.no_lookup, "the last one wins");
+        assert!(run(args(&["--refresh-lookup", "x.m4a", "--json"])).unwrap_err().contains("needs --lookup"));
     }
 
     #[test]
@@ -1594,7 +2009,7 @@ mod tests {
         cache_with_album(&dir);
         let cache_dir = dir.to_str().unwrap();
         let a = args(&["--no-lookup", "--cache-dir", cache_dir, "--artist", "Artist", "--album", "Album", "--title", "Song"]);
-        let (r, notices) = known_record(&a, &a.known_tags()).unwrap();
+        let (r, notices) = known_record(&a, &a.given().unwrap()).unwrap();
         assert!(notices.is_empty(), "{notices:?}");
         let tags = r.tags.unwrap();
         assert_eq!((tags.track, tags.track_total, tags.isrc.as_deref()), (Some(2), Some(2), Some("ISRC2")));
@@ -1605,8 +2020,13 @@ mod tests {
         assert!(art.starts_with(&dir) && art.is_file(), "{}", art.display());
         assert!(r.path.is_none() && r.written.is_none());
 
+        let a = args(&["--cache-dir", cache_dir, "--artist", "Artist", "--album", "Album", "--title", "Song", "--artwork", "", "--genre", ""]);
+        let (r, _) = known_record(&a, &a.given().unwrap()).unwrap();
+        assert!(r.album.is_some() && r.artwork.is_none(), "an empty --artwork leaves out the cover");
+        assert_eq!(r.tags.unwrap().genre, None, "and an empty tag the cached value");
+
         let a = args(&["--no-lookup", "--cache-dir", cache_dir, "--artist", "Nobody", "--album", "Nothing", "--title", "Song"]);
-        let (r, _) = known_record(&a, &a.known_tags()).unwrap();
+        let (r, _) = known_record(&a, &a.given().unwrap()).unwrap();
         assert!(r.album.is_none() && r.artwork.is_none());
         assert!(r.warnings[0].starts_with("album not identified"), "{:?}", r.warnings);
         assert_eq!(r.tags.unwrap().title.as_deref(), Some("Song"));
@@ -1618,13 +2038,15 @@ mod tests {
         let dir = temp_dir("exit");
         cache_with_album(&dir);
         let cache_dir = dir.to_str().unwrap();
-        // --dry-run stays offline without being --no-lookup.
-        let run_for = |artist: &str, how: &str| {
-            run(args(&[how, "--cache-dir", cache_dir, "--artist", artist, "--album", "Album", "--title", "Song"]))
+        // --dry-run stays offline even with --lookup.
+        let run_for = |artist: &str, how: &[&str]| {
+            let base = ["--cache-dir", cache_dir, "--artist", artist, "--album", "Album", "--title", "Song"];
+            run(args(&[how, &base[..]].concat()))
         };
-        assert!(run_for("Artist", "--dry-run").is_ok());
-        assert!(run_for("Nobody", "--dry-run").unwrap_err().contains("identified"));
-        assert!(run_for("Nobody", "--no-lookup").is_ok());
+        assert!(run_for("Artist", &["--lookup", "--dry-run"]).is_ok());
+        assert!(run_for("Nobody", &["--lookup", "--dry-run"]).unwrap_err().contains("identified"));
+        assert!(run_for("Nobody", &[]).is_ok(), "only the cache was used");
+        assert!(run_for("Nobody", &["--no-lookup"]).is_ok());
         crate::set_json_output(false);
         std::fs::remove_dir_all(&dir).unwrap();
     }
@@ -1652,7 +2074,7 @@ mod tests {
                 "--no-lookup", "--cache-dir", cache_dir.to_str().unwrap(), "--artist", artist, "--album", "Album",
                 "--title", "Song", "--artwork", art.to_str().unwrap(),
             ]);
-            known_record(&a, &a.known_tags()).unwrap().0
+            known_record(&a, &a.given().unwrap()).unwrap().0
         };
         let r = look_up(&cover, "Artist");
         let album = r.album.unwrap();
@@ -1666,10 +2088,10 @@ mod tests {
         assert_eq!(artwork_files(), before, "no image was copied into the cache");
 
         let a = args(&["--no-lookup", "--title", "Song", "--artwork", dir.join("missing.png").to_str().unwrap()]);
-        assert!(known_record(&a, &a.known_tags()).unwrap_err().contains("cannot read"));
+        assert!(known_record(&a, &a.given().unwrap()).unwrap_err().contains("cannot read"));
         std::fs::write(dir.join("text.png"), "not an image").unwrap();
         let a = args(&["--no-lookup", "--title", "Song", "--artwork", dir.join("text.png").to_str().unwrap()]);
-        assert!(known_record(&a, &a.known_tags()).unwrap_err().contains("isn't an image"));
+        assert!(known_record(&a, &a.given().unwrap()).unwrap_err().contains("isn't an image"));
         std::fs::remove_dir_all(&dir).unwrap();
     }
 
@@ -1710,7 +2132,8 @@ mod tests {
         let cache_dir = dir.to_str().unwrap();
         let search = |extra: &[&str]| {
             let base = ["--no-lookup", "--cache-dir", cache_dir, "--artist", "K'naan", "--title", "Wavin' Flag"];
-            search_records(&args(&[&base[..], extra].concat()))
+            let a = args(&[&base[..], extra].concat());
+            search_records(&a, &a.given().unwrap())
         };
         let (records, notices) = search(&[]).unwrap();
         assert!(records.is_empty());
@@ -1749,9 +2172,15 @@ mod tests {
         assert_eq!((tags(0).track, tags(0).disc), (Some(7), None), "no disc number on a single disc");
         assert_eq!((tags(1).disc, tags(1).disc_total), (Some(1), Some(2)));
 
-        assert!(search(&["--artwork", "a.png"]).unwrap_err().contains("needs --album"));
+        assert!(search(&["--artwork", "missing.png"]).unwrap_err().contains("cannot read"));
         let no_title = args(&["--no-lookup", "--cache-dir", cache_dir, "--artist", "K'naan"]);
-        assert!(search_records(&no_title).unwrap_err().contains("--title"));
+        assert!(search_records(&no_title, &no_title.given().unwrap()).unwrap_err().contains("--title"));
+        let (records, _) = search(&["--genre", "Pop", "--track", ""]).unwrap();
+        let tags = records[0].tags.as_ref().unwrap();
+        assert_eq!((tags.genre.as_deref(), tags.track), (Some("Pop"), None), "given tags replace the album's");
+        assert_eq!(tags.album.as_deref(), Some("Troubadour"), "each album's own names are kept");
+        let (records, _) = search(&["--artwork", ""]).unwrap();
+        assert!(records.iter().all(|r| r.artwork.is_none()));
         std::fs::remove_dir_all(&dir).unwrap();
     }
 
@@ -1759,10 +2188,10 @@ mod tests {
     fn needs_files_or_tags_and_somewhere_to_write() {
         let err = |a: &[&str]| run(args(a)).unwrap_err();
         assert!(err(&[]).contains("--title"));
-        assert!(err(&["--title", " "]).contains("--title"), "an empty tag isn't a tag");
+        assert!(err(&["--title", " "]).contains("give --title and --artist"), "an empty title can't be searched for");
         assert!(err(&["--title", "T", "--in-place"]).contains("need audio files"));
         assert!(err(&["some.m4a"]).contains("--json"));
-        assert!(err(&["some.m4a", "--json", "--artwork", "a.jpg"]).contains("needs --no-lookup"));
+        assert!(err(&["some.m4a", "--json", "--lookup", "--artwork", "a.jpg"]).contains("can't be used with --lookup"));
     }
 
     #[test]
@@ -1870,6 +2299,42 @@ mod tests {
                 assert_eq!(i.apple_album_id, Some(1465490842), "Apple's album ID must survive");
                 let t = mp4ameta::Tag::read_from_path(&path).unwrap();
                 assert_eq!(t.isrc(), Some("JPE561703332"), "ISRC as ----:com.apple.iTunes:ISRC");
+            }
+        }
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    /// Tags given as "" are removed from the file. Needs ffmpeg on the PATH;
+    /// skipped otherwise.
+    #[test]
+    fn removes_tags_in_every_format() {
+        let dir = temp_dir("remove");
+        let tags = ["-metadata", "title=Song", "-metadata", "artist=Band", "-metadata", "album=Record"];
+        let set = vec![
+            Change::Track(Some(3), Some(9)),
+            Change::Disc(Some(1), Some(2)),
+            Change::Text("genre", "Pop".into()),
+            Change::Text("publisher", "Label Co".into()),
+            Change::Artists(vec!["A".into(), "B".into()]),
+        ];
+        let remove = ["track_total", "disc", "disc_total", "genre", "publisher", "artists", "album", "cover"];
+        for ext in ["m4a", "mp3", "flac"] {
+            let path = dir.join(format!("t.{ext}"));
+            if !ffmpeg(&tags, &path) {
+                eprintln!("ffmpeg not available; skipping");
+                return;
+            }
+            write_tags(&path, ext, &set, Some(&png([1, 2, 3], 16)), &[]).unwrap();
+            let changes: Vec<Change> = remove.iter().map(|k| Change::Remove(k)).collect();
+            write_tags(&path, ext, &changes, None, &[]).unwrap();
+            let i = read_info(&path, ext).unwrap();
+            assert_eq!(i.track, (Some(3), None), "{ext}");
+            assert_eq!(i.disc, (None, None), "{ext}");
+            assert!(!i.text.contains_key("genre") && !i.text.contains_key("publisher"), "{ext}: {:?}", i.text);
+            assert!(i.artists.is_empty() && i.album.is_empty() && i.cover.is_none(), "{ext}");
+            assert_eq!((i.title.as_str(), i.artist.as_str()), ("Song", "Band"), "{ext}: the rest is kept");
+            if ext == "m4a" {
+                assert!(!std::fs::read(&path).unwrap().windows(7).any(|w| w == b"ARTISTS"), "no ARTISTS item");
             }
         }
         std::fs::remove_dir_all(&dir).unwrap();

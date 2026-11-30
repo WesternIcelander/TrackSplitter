@@ -112,7 +112,9 @@ Splitting is the other way round: it looks up online unless given
 - In .m4a files, the `moov` box (the index of the audio, and the tags) is
   moved in front of the audio if it comes after it, as ffmpeg's
   `-movflags +faststart` does, so players can start without reading the
-  whole file. Tracks made by splitting already have it in front.
+  whole file. Tracks made by splitting already have it in front. If the
+  move would push audio past 4 GB, the 32-bit chunk offset tables (`stco`)
+  are widened to 64-bit (`co64`).
 - Each file's audio is decoded with ffmpeg to check it isn't damaged or
   copy-protected, and has no [dropouts](#dropouts). Files that fail are
   flagged in the summary with ffmpeg's error. `--no-decode-check` skips this,

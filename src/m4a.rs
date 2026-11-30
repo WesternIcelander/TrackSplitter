@@ -190,6 +190,12 @@ pub fn moov_after_mdat(path: &Path) -> Result<bool, String> {
 /// they point to. The file is rewritten next to itself and renamed into
 /// place. Returns whether anything moved.
 pub fn move_moov_first(path: &Path) -> Result<bool, String> {
+    move_moov_first_within(path, u32::MAX as u64)
+}
+
+/// `move_moov_first`, with `limit` as the largest offset a 32-bit table
+/// (`stco`) may hold, so tests can reach it without a 4 GB file.
+fn move_moov_first_within(path: &Path, limit: u64) -> Result<bool, String> {
     use std::io::{Read, Seek, SeekFrom, Write};
     let err = |e: &dyn std::fmt::Display| format!("cannot move moov in {}: {e}", path.display());
     let mut file = std::fs::File::open(path).map_err(|e| err(&e))?;
@@ -220,23 +226,31 @@ pub fn move_moov_first(path: &Path) -> Result<bool, String> {
     order.push(m);
     let first = order.clone();
     order.extend((0..boxes.len()).filter(|i| !first.contains(i)));
-    let mut new_offset = vec![0u64; boxes.len()];
-    let mut at = 0u64;
-    for &i in &order {
-        new_offset[i] = at;
-        at += boxes[i].size;
-    }
-    // A file offset's new place: same distance into the same box.
-    let relocate = |x: u64| -> Option<u64> {
-        let i = boxes.iter().position(|b| x >= b.offset && x < b.offset + b.size)?;
-        Some(x - boxes[i].offset + new_offset[i])
+    // Where each box starts in the new file, given moov's new size.
+    let layout = |moov_size: u64| {
+        let mut new_offset = vec![0u64; boxes.len()];
+        let mut at = 0u64;
+        for &i in &order {
+            new_offset[i] = at;
+            at += if i == m { moov_size } else { boxes[i].size };
+        }
+        new_offset
     };
 
     let mut moov = vec![0u8; boxes[m].size as usize];
     file.seek(SeekFrom::Start(boxes[m].offset)).map_err(|e| err(&e))?;
     file.read_exact(&mut moov).map_err(|e| err(&e))?;
-    let end = moov.len();
-    fix_offsets(&mut moov, 0, end, &relocate).map_err(|e| err(&e))?;
+    let same_size = relocator(&boxes, layout(moov.len() as u64));
+    let moov = match fix_offsets(&moov, &same_size, false, limit) {
+        // Past what stco can hold: make every table co64. That makes moov
+        // bigger, which moves the audio further back, so place it again.
+        Err(FixErr::Overflow) => {
+            let grown = fix_offsets(&moov, &|x| Some(x), true, limit).map_err(|e| err(&e))?.len();
+            fix_offsets(&moov, &relocator(&boxes, layout(grown as u64)), true, limit)
+        }
+        other => other,
+    }
+    .map_err(|e| err(&e))?;
 
     let name = path.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default();
     let tmp = path.with_file_name(format!(".{name}.tracksplitter-tmp"));
@@ -265,50 +279,104 @@ pub fn move_moov_first(path: &Path) -> Result<bool, String> {
     Ok(true)
 }
 
-/// Rewrite every chunk offset (`stco`, `co64`) in `d[off..end]` with
-/// `relocate`.
-fn fix_offsets(d: &mut [u8], mut off: usize, end: usize, relocate: &dyn Fn(u64) -> Option<u64>) -> Result<(), String> {
-    while off + 8 <= end {
-        let (size, hdr) = box_size(&d[off..end.min(off + 16)], (end - off) as u64);
-        let size = size as usize;
-        if size < 8 || off + size > end {
-            return Err("damaged moov".into());
+/// A file offset's new place: the same distance into the same top-level box.
+fn relocator(boxes: &[TopBox], new_offset: Vec<u64>) -> impl Fn(u64) -> Option<u64> + '_ {
+    move |x| {
+        let i = boxes.iter().position(|b| x >= b.offset && x < b.offset + b.size)?;
+        Some(x - boxes[i].offset + new_offset[i])
+    }
+}
+
+#[derive(Debug, PartialEq)]
+enum FixErr {
+    /// An offset is past what a 32-bit table can hold.
+    Overflow,
+    Damaged(&'static str),
+}
+
+impl std::fmt::Display for FixErr {
+    fn fmt(&self, f: &mut std::fmt::Formatter) -> std::fmt::Result {
+        match self {
+            FixErr::Overflow => f.write_str("the file is too large for its chunk offsets"),
+            FixErr::Damaged(why) => f.write_str(why),
         }
-        let body = off + hdr as usize;
-        let typ: [u8; 4] = d[off + 4..off + 8].try_into().unwrap();
-        match &typ {
-            b"moov" | b"trak" | b"mdia" | b"minf" | b"stbl" => fix_offsets(d, body, off + size, relocate)?,
+    }
+}
+
+/// A copy of the boxes in `d` with every chunk offset (`stco`, `co64`)
+/// rewritten by `relocate`. With `widen`, `stco` tables become `co64`, and
+/// the boxes around them grow to match. Offsets above `limit` don't fit in
+/// `stco`.
+fn fix_offsets(d: &[u8], relocate: &dyn Fn(u64) -> Option<u64>, widen: bool, limit: u64) -> Result<Vec<u8>, FixErr> {
+    let mut out = Vec::with_capacity(d.len());
+    let mut off = 0;
+    while off + 8 <= d.len() {
+        let (size, hdr) = box_size(&d[off..d.len().min(off + 16)], (d.len() - off) as u64);
+        let (size, hdr) = (size as usize, hdr as usize);
+        if size < hdr || off + size > d.len() {
+            return Err(FixErr::Damaged("damaged moov"));
+        }
+        let mut typ: [u8; 4] = d[off + 4..off + 8].try_into().unwrap();
+        let body = &d[off + hdr..off + size];
+        let new_body = match &typ {
+            b"moov" | b"trak" | b"mdia" | b"minf" | b"stbl" => fix_offsets(body, relocate, widen, limit)?,
             b"stco" | b"co64" => {
+                let damaged = FixErr::Damaged("damaged chunk offset table");
                 let wide = &typ == b"co64";
                 let width = if wide { 8 } else { 4 };
-                if body + 8 > off + size {
-                    return Err("damaged chunk offset table".into());
+                if body.len() < 8 {
+                    return Err(damaged);
                 }
-                let count = u32::from_be_bytes(d[body + 4..body + 8].try_into().unwrap()) as usize;
-                if body + 8 + count * width > off + size {
-                    return Err("damaged chunk offset table".into());
+                let count = u32::from_be_bytes(body[4..8].try_into().unwrap()) as usize;
+                let table_end = 8 + count * width;
+                if table_end > body.len() {
+                    return Err(damaged);
                 }
+                let out_wide = wide || widen;
+                let mut nb = body[..8].to_vec(); // version, flags, entry count
                 for k in 0..count {
-                    let p = body + 8 + k * width;
+                    let p = 8 + k * width;
                     let old = if wide {
-                        u64::from_be_bytes(d[p..p + 8].try_into().unwrap())
+                        u64::from_be_bytes(body[p..p + 8].try_into().unwrap())
                     } else {
-                        u32::from_be_bytes(d[p..p + 4].try_into().unwrap()) as u64
+                        u32::from_be_bytes(body[p..p + 4].try_into().unwrap()) as u64
                     };
-                    let new = relocate(old).ok_or("a chunk offset points outside the file")?;
-                    if wide {
-                        d[p..p + 8].copy_from_slice(&new.to_be_bytes());
+                    let new = relocate(old).ok_or(FixErr::Damaged("a chunk offset points outside the file"))?;
+                    if out_wide {
+                        nb.extend_from_slice(&new.to_be_bytes());
+                    } else if new > limit {
+                        return Err(FixErr::Overflow);
                     } else {
-                        let new = u32::try_from(new).map_err(|_| "the file is too large for its chunk offsets")?;
-                        d[p..p + 4].copy_from_slice(&new.to_be_bytes());
+                        nb.extend_from_slice(&(new as u32).to_be_bytes());
                     }
                 }
+                nb.extend_from_slice(&body[table_end..]);
+                if out_wide {
+                    typ = *b"co64";
+                }
+                nb
             }
-            _ => {}
+            _ => {
+                out.extend_from_slice(&d[off..off + size]);
+                off += size;
+                continue;
+            }
+        };
+        // Same header form as before: a 64-bit size stays 64-bit.
+        if hdr == 16 {
+            out.extend_from_slice(&1u32.to_be_bytes());
+            out.extend_from_slice(&typ);
+            out.extend_from_slice(&((new_body.len() + 16) as u64).to_be_bytes());
+        } else {
+            let size = u32::try_from(new_body.len() + 8).map_err(|_| FixErr::Damaged("moov is too large"))?;
+            out.extend_from_slice(&size.to_be_bytes());
+            out.extend_from_slice(&typ);
         }
+        out.extend_from_slice(&new_body);
         off += size;
     }
-    Ok(())
+    out.extend_from_slice(&d[off..]);
+    Ok(out)
 }
 
 #[cfg(test)]
@@ -463,11 +531,10 @@ mod tests {
         ]
     }
 
-    /// Needs ffmpeg on the PATH; skipped otherwise.
-    #[test]
-    fn moves_moov_to_the_front() {
-        let dir = std::env::temp_dir().join(format!("tracksplitter-moov-{}", std::process::id()));
-        std::fs::create_dir_all(&dir).unwrap();
+    /// An ffmpeg-made file with moov after the audio, a cover and chapters;
+    /// None without ffmpeg.
+    fn moov_last_file(dir: &Path) -> Option<std::path::PathBuf> {
+        std::fs::create_dir_all(dir).unwrap();
         let cover = dir.join("cover.png");
         image::RgbImage::from_fn(300, 300, |x, y| image::Rgb([x as u8, y as u8, 90])).save(&cover).unwrap();
         let chapters = dir.join("chapters.txt");
@@ -490,11 +557,52 @@ mod tests {
             .is_ok_and(|s| s.success());
         if !made {
             eprintln!("ffmpeg not available; skipping");
-            return;
+            return None;
         }
         assert!(moov_after_mdat(&path).unwrap(), "{:?}", boxes_in(&path));
+        Some(path)
+    }
+
+    /// moov's chunk offset tables: each one's type and offsets.
+    fn offset_tables(p: &Path) -> Vec<(String, Vec<u64>)> {
+        fn walk(d: &[u8], found: &mut Vec<(String, Vec<u64>)>) {
+            let mut off = 0;
+            while off + 8 <= d.len() {
+                let (size, hdr) = box_size(&d[off..d.len().min(off + 16)], (d.len() - off) as u64);
+                let (size, hdr) = (size as usize, hdr as usize);
+                let body = &d[off + hdr..off + size];
+                match &d[off + 4..off + 8] {
+                    b"moov" | b"trak" | b"mdia" | b"minf" | b"stbl" => walk(body, found),
+                    t @ (b"stco" | b"co64") => {
+                        let width = if t == b"co64" { 8 } else { 4 };
+                        let count = u32::from_be_bytes(body[4..8].try_into().unwrap()) as usize;
+                        let offsets = (0..count)
+                            .map(|k| body[8 + k * width..8 + (k + 1) * width].iter().fold(0u64, |a, b| (a << 8) | *b as u64))
+                            .collect();
+                        found.push((String::from_utf8_lossy(t).into_owned(), offsets));
+                    }
+                    _ => {}
+                }
+                off += size;
+            }
+        }
+        let mut f = std::fs::File::open(p).unwrap();
+        let len = f.metadata().unwrap().len();
+        let moov = top_boxes(&mut f, len).unwrap().into_iter().find(|b| &b.typ == b"moov").unwrap();
+        let d = std::fs::read(p).unwrap();
+        let mut found = Vec::new();
+        walk(&d[moov.offset as usize..(moov.offset + moov.size) as usize], &mut found);
+        found
+    }
+
+    /// Needs ffmpeg on the PATH; skipped otherwise.
+    #[test]
+    fn moves_moov_to_the_front() {
+        let dir = std::env::temp_dir().join(format!("tracksplitter-moov-{}", std::process::id()));
+        let Some(path) = moov_last_file(&dir) else { return };
         let before = content(&path);
         let size = std::fs::metadata(&path).unwrap().len();
+        let tables = offset_tables(&path);
 
         assert!(move_moov_first(&path).unwrap());
         let order = boxes_in(&path);
@@ -502,10 +610,45 @@ mod tests {
         assert!(!moov_after_mdat(&path).unwrap());
         assert_eq!(content(&path), before, "audio, cover and chapters are unchanged");
         assert_eq!(std::fs::metadata(&path).unwrap().len(), size);
+        let types = |t: &[(String, Vec<u64>)]| t.iter().map(|(t, o)| (t.clone(), o.len())).collect::<Vec<_>>();
+        assert_eq!(types(&offset_tables(&path)), types(&tables), "the tables keep their width");
         assert!(before[2].contains("title=Two") && before[2].contains("artist=Band"), "{}", before[2]);
 
         assert!(!move_moov_first(&path).unwrap(), "already first");
         assert!(std::fs::read_dir(&dir).unwrap().all(|e| !e.unwrap().file_name().to_string_lossy().contains("tmp")));
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    /// Needs ffmpeg on the PATH; skipped otherwise.
+    #[test]
+    fn widens_chunk_offsets_that_no_longer_fit() {
+        let dir = std::env::temp_dir().join(format!("tracksplitter-co64-{}", std::process::id()));
+        let Some(path) = moov_last_file(&dir) else { return };
+        let before = content(&path);
+        let size = std::fs::metadata(&path).unwrap().len();
+        let tables = offset_tables(&path);
+        assert!(tables.len() >= 2 && tables.iter().all(|(t, _)| t == "stco"), "{tables:?}");
+
+        // Where the chunks land after an ordinary move, from a copy.
+        let copy = dir.join("copy.m4a");
+        std::fs::copy(&path, &copy).unwrap();
+        move_moov_first(&copy).unwrap();
+        let moved: Vec<u64> = offset_tables(&copy).into_iter().flat_map(|(_, o)| o).collect();
+        // As though 32 bits ended at the first chunk: it would still fit, the
+        // rest wouldn't, and every table is widened.
+        let limit = *moved.iter().min().unwrap();
+        assert!(moved.iter().any(|&o| o > limit));
+        assert!(move_moov_first_within(&path, limit).unwrap());
+        assert_eq!(&boxes_in(&path)[..2], ["ftyp", "moov"]);
+        let entries: u64 = tables.iter().map(|(_, o)| o.len() as u64).sum();
+        // Every chunk moves 4 bytes further per entry, as moov grew by that.
+        let widened: Vec<_> = offset_tables(&copy)
+            .into_iter()
+            .map(|(_, o)| ("co64".to_string(), o.iter().map(|x| x + 4 * entries).collect::<Vec<_>>()))
+            .collect();
+        assert_eq!(offset_tables(&path), widened);
+        assert_eq!(std::fs::metadata(&path).unwrap().len(), size + 4 * entries);
+        assert_eq!(content(&path), before, "audio, cover and chapters are unchanged");
         std::fs::remove_dir_all(&dir).unwrap();
     }
 
@@ -517,25 +660,54 @@ mod tests {
             b.extend_from_slice(body);
             b
         }
+        fn boxed64(typ: &[u8; 4], body: &[u8]) -> Vec<u8> {
+            let mut b = 1u32.to_be_bytes().to_vec();
+            b.extend_from_slice(typ);
+            b.extend_from_slice(&((body.len() + 16) as u64).to_be_bytes());
+            b.extend_from_slice(body);
+            b
+        }
+        let num = |d: &[u8], at: usize, w: usize| d[at..at + w].iter().fold(0u64, |a, b| (a << 8) | *b as u64);
         let mut stco = vec![0, 0, 0, 0, 0, 0, 0, 2];
         stco.extend([100u32, 200].iter().flat_map(|n| n.to_be_bytes()));
         let mut co64 = vec![0, 0, 0, 0, 0, 0, 0, 1];
         co64.extend(300u64.to_be_bytes());
         let stbl = [boxed(b"stco", &stco), boxed(b"co64", &co64)].concat();
-        let trak = boxed(b"trak", &boxed(b"mdia", &boxed(b"minf", &boxed(b"stbl", &stbl))));
-        let mut moov = boxed(b"moov", &trak);
-        let end = moov.len();
-        fix_offsets(&mut moov, 0, end, &|x| Some(x + 1000)).unwrap();
-        let num = |at: usize, w: usize| moov[at..at + w].iter().fold(0u64, |a, b| (a << 8) | *b as u64);
-        // moov, trak, mdia, minf, stbl headers, then stco's header and fields.
-        let stco_entries = 8 * 5 + 8 + 8;
-        assert_eq!((num(stco_entries, 4), num(stco_entries + 4, 4)), (1100, 1200));
+        // mdia has a 64-bit size, which it keeps.
+        let moov = boxed(b"moov", &boxed(b"trak", &boxed64(b"mdia", &boxed(b"minf", &boxed(b"stbl", &stbl)))));
+        let limit = u32::MAX as u64;
+
+        let out = fix_offsets(&moov, &|x| Some(x + 1000), false, limit).unwrap();
+        assert_eq!(out.len(), moov.len());
+        // moov, trak headers, mdia's 16-byte one, minf, stbl, then stco's
+        // header and fields.
+        let stco_entries = 8 * 2 + 16 + 8 * 2 + 8 + 8;
+        assert_eq!((num(&out, stco_entries, 4), num(&out, stco_entries + 4, 4)), (1100, 1200));
         // After stco's two entries, co64's header and fields.
         let co64_entries = stco_entries + 2 * 4 + 8 + 8;
-        assert_eq!(num(co64_entries, 8), 1300);
+        assert_eq!(num(&out, co64_entries, 8), 1300);
 
-        assert!(fix_offsets(&mut moov, 0, end, &|x| Some(x + u32::MAX as u64)).unwrap_err().contains("too large"));
-        assert!(fix_offsets(&mut moov, 0, end, &|_| None).unwrap_err().contains("outside"));
+        let past = |x| Some(x + limit);
+        assert_eq!(fix_offsets(&moov, &past, false, limit), Err(FixErr::Overflow));
+        assert_eq!(fix_offsets(&moov, &|_| None, false, limit), Err(FixErr::Damaged("a chunk offset points outside the file")));
+
+        // Widened: stco becomes co64, two entries 4 bytes longer, and each box
+        // around it grows by 8.
+        let out = fix_offsets(&moov, &past, true, limit).unwrap();
+        assert_eq!(out.len(), moov.len() + 8);
+        let sizes = [(0, 4), (8, 4), (16 + 8, 8), (32, 4), (40, 4)];
+        let before: Vec<u64> = sizes.iter().map(|&(at, w)| num(&moov, at, w)).collect();
+        let after: Vec<u64> = sizes.iter().map(|&(at, w)| num(&out, at, w)).collect();
+        assert_eq!(after, before.iter().map(|s| s + 8).collect::<Vec<_>>());
+        assert_eq!(&out[16 + 4..16 + 8], b"mdia");
+        assert_eq!(num(&out, 16, 4), 1, "mdia keeps its 64-bit size");
+        let stco_at = stco_entries - 16;
+        assert_eq!(&out[stco_at + 4..stco_at + 8], b"co64");
+        assert_eq!(num(&out, stco_at, 4), 8 + 8 + 2 * 8);
+        assert_eq!((num(&out, stco_entries, 8), num(&out, stco_entries + 8, 8)), (100 + limit, 200 + limit));
+        let co64_entries = stco_entries + 2 * 8 + 8 + 8;
+        assert_eq!(num(&out, co64_entries, 8), 300 + limit);
+        assert_eq!(out.len(), co64_entries + 8);
     }
-
 }
+

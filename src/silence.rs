@@ -4,6 +4,12 @@
 //! A dropout is exact digital silence that cuts in and out abruptly: loud audio
 //! right up to the gap and right after it. Silence in music almost never looks
 //! like that. It fades out first, or still carries a little noise or dither.
+//!
+//! Lossy codecs smear the gap's edges: AAC encoders (ffmpeg's newer ones, and
+//! Apple's) leave up to about 40 ms of fading sound after the cut, and faint
+//! "pre-echo" before the audio comes back, so the gap decodes as near-silence
+//! with only a little exact silence in it. The edges are found by looking out
+//! from the near-silence for where the sound suddenly fell and rose again.
 
 use std::io::Read;
 use std::path::Path;
@@ -11,12 +17,22 @@ use std::process::{Command, Stdio};
 
 /// Sample rate the audio is analyzed at.
 const RATE: u32 = 48_000;
-/// Shortest gap reported (20 ms).
-const MIN_GAP: usize = RATE as usize / 50;
-/// How close to a gap, on each side, audio must be loud (10 ms). Lossy codecs
-/// leave a few milliseconds of faint ringing between the audio and the
-/// silence, so this can't be much shorter.
-const EDGE: usize = RATE as usize / 100;
+/// Shortest run of near-silence that can be a dropout (15 ms).
+const MIN_GAP: usize = RATE as usize * 15 / 1000;
+/// "Near-silence": a peak of at most -54 dBFS.
+const QUIET: u16 = 64;
+/// How far on each side of the silence the gap's edges are looked for
+/// (50 ms): the sound a codec smears into the gap.
+const TAIL: usize = RATE as usize / 20;
+/// The edges are found a millisecond at a time. The near-silence must also
+/// hold this much exact silence (1 ms), which a noise floor or dither never
+/// has.
+const BLOCK: usize = RATE as usize / 1000;
+/// At the edges, the sound falls (or rises) at least this many times (about
+/// 10 dB) within a millisecond, and stays quieter all the way to the
+/// silence. Fades change far more gradually. AAC at 128 kbit/s can ring at
+/// only 10 dB below the music for 20 ms after a cut.
+const DROP: u16 = 3;
 /// "Loud": a peak above -40 dBFS.
 const LOUD: u16 = 328;
 /// Gaps this close to either end of the track are ignored (1 s): tracks can
@@ -48,8 +64,19 @@ impl Decoded {
 /// Decode the first audio stream of `path`, collecting decode errors and
 /// dropouts. None if ffmpeg can't be run.
 pub fn decode(ffmpeg: &Path, path: &Path) -> Option<Decoded> {
-    let mut child = Command::new(ffmpeg)
-        .args(["-nostdin", "-v", "error", "-i"])
+    decode_range(ffmpeg, path, None)
+}
+
+/// Like `decode`, but only `duration` seconds from `start`, when given.
+/// Dropouts are timed from `start`.
+pub fn decode_range(ffmpeg: &Path, path: &Path, range: Option<(f64, f64)>) -> Option<Decoded> {
+    let mut cmd = Command::new(ffmpeg);
+    cmd.args(["-nostdin", "-v", "error"]);
+    if let Some((start, duration)) = range {
+        cmd.args(["-ss", &format!("{start:.3}"), "-t", &format!("{duration:.3}")]);
+    }
+    let mut child = cmd
+        .arg("-i")
         .arg(path)
         .args(["-map", "0:a:0", "-ac", "1", "-ar"])
         .arg(RATE.to_string())
@@ -102,44 +129,112 @@ pub fn decode(ffmpeg: &Path, path: &Path) -> Option<Decoded> {
 struct Scanner {
     /// Samples seen so far.
     pos: usize,
-    /// Peaks of the last `EDGE` samples, as a ring buffer.
+    /// Peaks of the last `TAIL + MIN_GAP` samples, as a ring buffer: by the
+    /// time a run of near-silence is long enough to check, it still holds the
+    /// `TAIL` samples before the run.
     recent: Vec<u16>,
-    /// Start of the current run of zero samples, and the peak before it.
-    run: Option<(usize, u16)>,
-    /// A run that has ended, waiting for `EDGE` samples after it:
-    /// (start, end, peak before, peak after so far).
-    pending: Option<(usize, usize, u16, u16)>,
+    /// The current run of near-silence.
+    run: Option<Run>,
+    /// A run that was cut into and has ended, waiting for `TAIL` samples
+    /// after it: (cut, end).
+    pending: Option<(usize, usize)>,
     found: Vec<(usize, usize)>,
 }
+
+#[derive(Clone, Copy)]
+struct Run {
+    start: usize,
+    /// Zero samples in a row, so far.
+    zeros: usize,
+    /// Whether it has held `BLOCK` zero samples in a row.
+    silent: bool,
+    /// Once the run is `MIN_GAP` long, where the sound was cut (None: no
+    /// cut, so not a dropout).
+    cut: Option<Option<usize>>,
+}
+
+const CAP: usize = TAIL + MIN_GAP;
 
 impl Scanner {
     fn push(&mut self, s: i16) {
         let a = s.unsigned_abs();
-        if let Some((start, end, before, after)) = &mut self.pending {
-            *after = (*after).max(a);
-            if self.pos - *end + 1 >= EDGE {
-                if *before >= LOUD && *after >= LOUD {
-                    self.found.push((*start, *end));
+        if self.recent.len() < CAP {
+            self.recent.push(a);
+        } else {
+            self.recent[self.pos % CAP] = a;
+        }
+        if a <= QUIET {
+            let pos = self.pos;
+            let run = self.run.get_or_insert(Run { start: pos, zeros: 0, silent: false, cut: None });
+            run.zeros = if a == 0 { run.zeros + 1 } else { 0 };
+            run.silent |= run.zeros >= BLOCK;
+            let start = run.start;
+            if pos + 1 - start == MIN_GAP {
+                let cut = self.find_cut(start);
+                if let Some(run) = &mut self.run {
+                    run.cut = Some(cut);
+                }
+            }
+        } else if let Some(Run { silent: true, cut: Some(Some(cut)), .. }) = self.run.take() {
+            if cut >= MARGIN && self.pending.is_none() {
+                self.pending = Some((cut, self.pos));
+            }
+        }
+        if let Some((cut, end)) = self.pending {
+            if self.pos + 1 - end >= TAIL {
+                if let Some(rise) = self.find_rise(end) {
+                    self.found.push((cut, rise));
                 }
                 self.pending = None;
             }
         }
-        if s == 0 {
-            if self.run.is_none() {
-                let before = if self.recent.len() == EDGE { self.recent.iter().copied().max().unwrap_or(0) } else { 0 };
-                self.run = Some((self.pos, before));
-            }
-        } else if let Some((start, before)) = self.run.take() {
-            if self.pos - start >= MIN_GAP && start >= MARGIN && self.pending.is_none() {
-                self.pending = Some((start, self.pos, before, a));
-            }
-        }
-        if self.recent.len() < EDGE {
-            self.recent.push(a);
-        } else {
-            self.recent[self.pos % EDGE] = a;
-        }
         self.pos += 1;
+    }
+
+    fn at(&self, i: usize) -> u16 {
+        self.recent[i % CAP]
+    }
+
+    /// Where the sound was cut before the near-silence starting at `start`:
+    /// just after a loud millisecond, the sound falls `DROP` times quieter
+    /// within the next millisecond and stays there until the near-silence.
+    /// Of those within `TAIL`, the loudest: a codec's fading sound can have
+    /// sudden steps of its own. None if the sound faded out instead.
+    fn find_cut(&self, start: usize) -> Option<usize> {
+        let mut best: Option<(u16, usize)> = None;
+        for j in 0..TAIL / BLOCK {
+            let Some(begin) = start.checked_sub((j + 1) * BLOCK) else { break };
+            let end = begin + BLOCK;
+            let peak = (begin..end).map(|i| self.at(i)).max().unwrap_or(0);
+            if peak < LOUD || best.is_some_and(|(p, _)| peak <= p) {
+                continue;
+            }
+            let last = (begin..start).rev().find(|&i| self.at(i) > peak / DROP).unwrap_or(begin);
+            if last < end + BLOCK {
+                best = Some((peak, last + 1));
+            }
+        }
+        best.map(|(_, cut)| cut)
+    }
+
+    /// Where the sound came back after the near-silence ending at `end`, the
+    /// mirror image of `find_cut`. The `TAIL` samples after `end` must have
+    /// been seen. None if it faded in.
+    fn find_rise(&self, end: usize) -> Option<usize> {
+        let mut best: Option<(u16, usize)> = None;
+        for j in 0..TAIL / BLOCK {
+            let begin = end + j * BLOCK;
+            let stop = begin + BLOCK;
+            let peak = (begin..stop).map(|i| self.at(i)).max().unwrap_or(0);
+            if peak < LOUD || best.is_some_and(|(p, _)| peak <= p) {
+                continue;
+            }
+            let first = (end..stop).find(|&i| self.at(i) > peak / DROP).unwrap_or(begin);
+            if first + BLOCK >= begin {
+                best = Some((peak, first));
+            }
+        }
+        best.map(|(_, rise)| rise)
     }
 
     fn finish(self) -> Vec<Gap> {
@@ -203,9 +298,58 @@ mod tests {
         }
         let gaps = scan(&x);
         assert_eq!(gaps.len(), 2);
-        assert!((gaps[0].start - 3.0).abs() < 0.001 && (gaps[0].len - 0.069).abs() < 0.001);
-        assert!((gaps[1].start - 6.0).abs() < 0.001);
-        assert_eq!(describe(&gaps), "0:03.00 (69 ms), 0:06.00 (64 ms)");
+        // The ringing on both sides of the first gap counts as part of it.
+        assert!((gaps[0].start - 2.996).abs() < 0.001 && (gaps[0].len - 0.077).abs() < 0.001, "{gaps:?}");
+        assert!((gaps[1].start - 6.0).abs() < 0.001 && (gaps[1].len - 0.064).abs() < 0.001, "{gaps:?}");
+        assert_eq!(describe(&gaps), "0:03.00 (77 ms), 0:06.00 (64 ms)");
+    }
+
+    #[test]
+    fn finds_gaps_a_codec_smeared() {
+        // AAC fills the first 36 ms of a 60 ms gap with sound fading from
+        // -20 dB, leaving 24 ms of exact silence.
+        let mut x = signal(10_000, &[(4_000, 60, false)]);
+        for i in 0..36 * MS {
+            let fade = 0.1 * (-(i as f64) / (6.0 * MS as f64)).exp();
+            x[4_000 * MS + i] = (((i as f64) * 0.05).sin() * 8000.0 * fade) as i16;
+        }
+        let gaps = scan(&x);
+        assert_eq!(gaps.len(), 1, "{gaps:?}");
+        assert!((gaps[0].start - 4.0).abs() < 0.001 && (gaps[0].len - 0.060).abs() < 0.001, "{gaps:?}");
+
+        // And with the faint "pre-echo" that comes before the audio returns,
+        // leaving only 4 ms of exact silence in near-silence.
+        let mut z = x.clone();
+        for i in 0..20 * MS {
+            let level = 40.0 * (i as f64 / (20 * MS) as f64);
+            z[4_040 * MS + i] = (((i as f64) * 0.05).sin() * level) as i16;
+        }
+        let gaps = scan(&z);
+        assert_eq!(gaps.len(), 1, "{gaps:?}");
+        assert!((gaps[0].start - 4.0).abs() < 0.001 && (gaps[0].len - 0.060).abs() < 0.001, "{gaps:?}");
+
+        // Pre-echo with a step of its own: the gap ends where the music
+        // returns, not at the step.
+        let mut w = z.clone();
+        for (i, v) in w.iter_mut().enumerate().take(4_060 * MS).skip(4_050 * MS) {
+            *v = ((i as f64 * 0.05).sin() * 400.0) as i16;
+        }
+        let gaps = scan(&w);
+        assert_eq!(gaps.len(), 1, "{gaps:?}");
+        assert!((gaps[0].len - 0.060).abs() < 0.001, "{gaps:?}");
+
+        // Music fading back in over 50 ms isn't a dropout either.
+        let mut v = x.clone();
+        for i in 0..50 * MS {
+            let p = 4_060 * MS + i;
+            v[p] = (v[p] as f64 * (i as f64 / (50 * MS) as f64).powi(4)) as i16;
+        }
+        assert!(scan(&v).is_empty());
+
+        // The same with a 50 ms fade-out before it is music.
+        let mut y = signal(10_000, &[(4_000, 60, true)]);
+        y[4_000 * MS..4_036 * MS].copy_from_slice(&x[4_000 * MS..4_036 * MS]);
+        assert!(scan(&y).is_empty());
     }
 
     #[test]
@@ -221,28 +365,41 @@ mod tests {
         assert!(scan(&x).is_empty(), "dither");
     }
 
+    /// Needs ffmpeg on the PATH; skipped otherwise.
     #[test]
-    fn finds_dropouts_in_an_encoded_file() {
+    fn finds_dropouts_in_encoded_files() {
         let dir = std::env::temp_dir().join(format!("tracksplitter-silence-{}", std::process::id()));
         std::fs::create_dir_all(&dir).unwrap();
-        let path = dir.join("t.m4a");
-        // 6 s of noise with 60 ms cut out at 2.5 s, encoded to AAC.
-        let made = Command::new("ffmpeg")
-            .args(["-nostdin", "-v", "error", "-y", "-f", "lavfi", "-i"])
-            .arg("anoisesrc=d=6:a=0.3:r=48000,volume='if(between(t,2.5,2.56),0,1)':eval=frame")
-            .args(["-af", "asetnsamples=48"])
-            .args(["-c:a", "aac", "-b:a", "256k"])
-            .arg(&path)
-            .status()
-            .is_ok_and(|s| s.success());
-        if !made {
-            eprintln!("ffmpeg not available; skipping");
-            return;
+        // 9 s of noise with 60 ms cut out at 2.5 s and 6.5 s. The volume is
+        // decided per frame, so the frames are made 1 ms long. Where the
+        // gaps fall against AAC's frames, ffmpeg 9 leaves about 18 ms of
+        // exact silence in the first and 2 ms in the second.
+        let source = "anoisesrc=d=9:a=0.3:r=48000:nb_samples=48,\
+                      volume='if(between(t,2.5,2.56)+between(t,6.5,6.56),0,1)':eval=frame";
+        // FLAC keeps the cut exact; AAC smears it.
+        for (ext, codec, tolerance) in [("flac", "flac", 0.001), ("m4a", "aac", 0.005)] {
+            let path = dir.join(format!("t.{ext}"));
+            let made = Command::new("ffmpeg")
+                .args(["-nostdin", "-v", "error", "-y", "-f", "lavfi", "-i", source, "-c:a", codec])
+                .arg(&path)
+                .status()
+                .is_ok_and(|s| s.success());
+            if !made {
+                eprintln!("ffmpeg not available; skipping");
+                return;
+            }
+            let d = decode(Path::new("ffmpeg"), &path).unwrap();
+            assert!(d.clean(), "{:?}", d.errors);
+            assert_eq!(d.dropouts.len(), 2, "{ext}: {:?}", d.dropouts);
+            for (g, at) in d.dropouts.iter().zip([2.5, 6.5]) {
+                assert!((g.start - at).abs() < tolerance && (g.len - 0.06).abs() < 0.003, "{ext}: {g:?}");
+            }
+
+            // A range is timed from its start.
+            let d = decode_range(Path::new("ffmpeg"), &path, Some((5.0, 4.0))).unwrap();
+            assert_eq!(d.dropouts.len(), 1, "{ext}: {:?}", d.dropouts);
+            assert!((d.dropouts[0].start - 1.5).abs() < tolerance + 0.002, "{ext}: {:?}", d.dropouts);
         }
-        let d = decode(Path::new("ffmpeg"), &path).unwrap();
-        assert!(d.clean(), "{:?}", d.errors);
-        assert_eq!(d.dropouts.len(), 1, "{:?}", d.dropouts);
-        assert!((d.dropouts[0].start - 2.5).abs() < 0.03, "{:?}", d.dropouts);
         std::fs::remove_dir_all(&dir).unwrap();
     }
 }

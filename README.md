@@ -42,7 +42,7 @@ paths in the JSON are read relative to the JSON file.
 | `-v, --verbose` | Show each album candidate that was checked |
 | `-y, --overwrite` | Overwrite existing files (by default they are skipped) |
 | `-n, --dry-run` | Print the ffmpeg commands without running them |
-| `--no-dropout-check` | Don't check finished tracks for dropouts (see [Dropouts](#dropouts)) |
+| `--no-dropout-check` | Don't check the recording for dropouts (see [Dropouts](#dropouts)) |
 | `--ffmpeg <PATH>` | ffmpeg executable to use |
 
 ## Metadata of existing files
@@ -312,17 +312,25 @@ their album's track list, dropouts, and other warnings.
 ## Dropouts
 
 A recording can lose bits of audio, for example when the player or OBS skips
-a buffer. Each finished track is decoded and checked for these, and every one
-is listed with its position:
+a buffer. When splitting, each track's part of the recording is decoded and
+checked for these (the recording rather than the finished track, since
+encoding the track blurs a dropout's edges); `metadata` checks each file. Every
+dropout is listed with its position in the track:
 
 ```
 the audio drops out at 1:33.22 (68 ms); the recording may have lost audio there
 ```
 
-A dropout is at least 20 ms of exact digital silence with loud audio within
-10 ms on both sides. Silence in music almost always fades out first or still
-carries a little noise, so it isn't reported, and neither is silence in the
-first or last second of a track. Hard stops in electronic music can still look
+A dropout is a sudden cut from loud audio to digital silence, and an equally
+sudden return. Lossy formats such as AAC blur the edges, leaving up to about
+40 ms of fading sound after the cut and faint "pre-echo" before the return.
+So a dropout is at least 15 ms of near-silence (below -54 dBFS) holding at
+least 1 ms of exact silence, with the audio falling (and rising again) by
+about 10 dB or more within a millisecond, no more than 50 ms from it. In AAC,
+dropouts of about 60 ms or longer are found reliably, and most of 45 ms;
+shorter ones can be blurred away entirely. Silence in music almost always
+fades out first or still carries a little noise, so it isn't reported, and
+neither is silence in the first or last second of a track. Hard stops in electronic music can still look
 like dropouts, so listen to check. Dropouts are in the recording itself, so
 splitting again won't fix them.
 

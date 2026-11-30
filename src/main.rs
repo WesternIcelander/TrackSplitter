@@ -144,8 +144,8 @@ struct SplitArgs {
     #[arg(long, default_value_t = 0.0)]
     min_duration: f64,
 
-    /// Don't check each finished track for dropouts (moments where the
-    /// recording lost its audio)
+    /// Don't check each track's part of the recording for dropouts (moments
+    /// where the recording lost its audio)
     #[arg(long)]
     no_dropout_check: bool,
 
@@ -545,8 +545,10 @@ fn run(mut cli: SplitArgs) -> Result<(), String> {
                 attention.push(format!("{e}; ARTISTS not saved"));
             }
         }
+        // The recording is checked rather than the finished track: lossy
+        // encoders smear a dropout's edges, which makes it harder to find.
         if !cli.no_dropout_check {
-            if let Some(d) = silence::decode(&cli.ffmpeg, &out_path) {
+            if let Some(d) = silence::decode_range(&cli.ffmpeg, &video, Some((start, duration))) {
                 if !d.dropouts.is_empty() {
                     let msg = dropout_message(&d.dropouts);
                     out!("     {msg}");

@@ -143,6 +143,174 @@ pub fn blank_boxes(path: &Path, boxes: &[BoxPos]) -> Result<(), String> {
     file.sync_all().map_err(|e| err(&e))
 }
 
+/// A top-level box: where it is, how long, and its type.
+#[derive(Debug, Clone, Copy)]
+struct TopBox {
+    offset: u64,
+    size: u64,
+    typ: [u8; 4],
+}
+
+fn top_boxes(file: &mut std::fs::File, len: u64) -> std::io::Result<Vec<TopBox>> {
+    use std::io::{Read, Seek, SeekFrom};
+    let mut boxes = Vec::new();
+    let mut off = 0u64;
+    while off + 8 <= len {
+        let mut hdr = [0u8; 16];
+        file.seek(SeekFrom::Start(off))?;
+        let n = file.read(&mut hdr)?;
+        if n < 8 {
+            break;
+        }
+        let (size, _) = box_size(&hdr[..n], len - off);
+        if size < 8 || off + size > len {
+            break;
+        }
+        boxes.push(TopBox { offset: off, size, typ: hdr[4..8].try_into().unwrap() });
+        off += size;
+    }
+    Ok(boxes)
+}
+
+/// Whether the file's `moov` comes after audio data (`mdat`), so players
+/// must read to the end of the file before they can start.
+pub fn moov_after_mdat(path: &Path) -> Result<bool, String> {
+    let err = |e: &dyn std::fmt::Display| format!("cannot read {}: {e}", path.display());
+    let mut file = std::fs::File::open(path).map_err(|e| err(&e))?;
+    let len = file.metadata().map_err(|e| err(&e))?.len();
+    let boxes = top_boxes(&mut file, len).map_err(|e| err(&e))?;
+    let moov = boxes.iter().position(|b| &b.typ == b"moov");
+    let mdat = boxes.iter().position(|b| &b.typ == b"mdat");
+    Ok(matches!((moov, mdat), (Some(m), Some(d)) if m > d))
+}
+
+/// Move `moov` to the front of the file, after `ftyp`, as ffmpeg's
+/// `-movflags +faststart` does: everything else keeps its order, and the
+/// chunk offsets in `moov` (`stco`, `co64`) are moved along with the data
+/// they point to. The file is rewritten next to itself and renamed into
+/// place. Returns whether anything moved.
+pub fn move_moov_first(path: &Path) -> Result<bool, String> {
+    use std::io::{Read, Seek, SeekFrom, Write};
+    let err = |e: &dyn std::fmt::Display| format!("cannot move moov in {}: {e}", path.display());
+    let mut file = std::fs::File::open(path).map_err(|e| err(&e))?;
+    let meta = file.metadata().map_err(|e| err(&e))?;
+    let len = meta.len();
+    let boxes = top_boxes(&mut file, len).map_err(|e| err(&e))?;
+    let (Some(m), Some(d)) =
+        (boxes.iter().position(|b| &b.typ == b"moov"), boxes.iter().position(|b| &b.typ == b"mdat"))
+    else {
+        return Ok(false);
+    };
+    if m < d {
+        return Ok(false);
+    }
+    if boxes.iter().any(|b| &b.typ == b"moof") {
+        return Err(err(&"fragmented files aren't supported"));
+    }
+    let covered: u64 = boxes.iter().map(|b| b.size).sum();
+    if covered != len {
+        return Err(err(&"the file has trailing data that isn't a box"));
+    }
+
+    // The new order: ftyp (if first), moov, then the rest as they were.
+    let mut order: Vec<usize> = Vec::new();
+    if &boxes[0].typ == b"ftyp" {
+        order.push(0);
+    }
+    order.push(m);
+    let first = order.clone();
+    order.extend((0..boxes.len()).filter(|i| !first.contains(i)));
+    let mut new_offset = vec![0u64; boxes.len()];
+    let mut at = 0u64;
+    for &i in &order {
+        new_offset[i] = at;
+        at += boxes[i].size;
+    }
+    // A file offset's new place: same distance into the same box.
+    let relocate = |x: u64| -> Option<u64> {
+        let i = boxes.iter().position(|b| x >= b.offset && x < b.offset + b.size)?;
+        Some(x - boxes[i].offset + new_offset[i])
+    };
+
+    let mut moov = vec![0u8; boxes[m].size as usize];
+    file.seek(SeekFrom::Start(boxes[m].offset)).map_err(|e| err(&e))?;
+    file.read_exact(&mut moov).map_err(|e| err(&e))?;
+    let end = moov.len();
+    fix_offsets(&mut moov, 0, end, &relocate).map_err(|e| err(&e))?;
+
+    let name = path.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default();
+    let tmp = path.with_file_name(format!(".{name}.tracksplitter-tmp"));
+    let result = (|| -> std::io::Result<()> {
+        let mut out = std::io::BufWriter::new(std::fs::File::create(&tmp)?);
+        for &i in &order {
+            if i == m {
+                out.write_all(&moov)?;
+            } else {
+                file.seek(SeekFrom::Start(boxes[i].offset))?;
+                let copied = std::io::copy(&mut (&mut file).take(boxes[i].size), &mut out)?;
+                if copied != boxes[i].size {
+                    return Err(std::io::Error::new(std::io::ErrorKind::UnexpectedEof, "file changed while copying"));
+                }
+            }
+        }
+        let out = out.into_inner().map_err(|e| e.into_error())?;
+        out.set_permissions(meta.permissions())?;
+        out.sync_all()?;
+        std::fs::rename(&tmp, path)
+    })();
+    if let Err(e) = result {
+        let _ = std::fs::remove_file(&tmp);
+        return Err(err(&e));
+    }
+    Ok(true)
+}
+
+/// Rewrite every chunk offset (`stco`, `co64`) in `d[off..end]` with
+/// `relocate`.
+fn fix_offsets(d: &mut [u8], mut off: usize, end: usize, relocate: &dyn Fn(u64) -> Option<u64>) -> Result<(), String> {
+    while off + 8 <= end {
+        let (size, hdr) = box_size(&d[off..end.min(off + 16)], (end - off) as u64);
+        let size = size as usize;
+        if size < 8 || off + size > end {
+            return Err("damaged moov".into());
+        }
+        let body = off + hdr as usize;
+        let typ: [u8; 4] = d[off + 4..off + 8].try_into().unwrap();
+        match &typ {
+            b"moov" | b"trak" | b"mdia" | b"minf" | b"stbl" => fix_offsets(d, body, off + size, relocate)?,
+            b"stco" | b"co64" => {
+                let wide = &typ == b"co64";
+                let width = if wide { 8 } else { 4 };
+                if body + 8 > off + size {
+                    return Err("damaged chunk offset table".into());
+                }
+                let count = u32::from_be_bytes(d[body + 4..body + 8].try_into().unwrap()) as usize;
+                if body + 8 + count * width > off + size {
+                    return Err("damaged chunk offset table".into());
+                }
+                for k in 0..count {
+                    let p = body + 8 + k * width;
+                    let old = if wide {
+                        u64::from_be_bytes(d[p..p + 8].try_into().unwrap())
+                    } else {
+                        u32::from_be_bytes(d[p..p + 4].try_into().unwrap()) as u64
+                    };
+                    let new = relocate(old).ok_or("a chunk offset points outside the file")?;
+                    if wide {
+                        d[p..p + 8].copy_from_slice(&new.to_be_bytes());
+                    } else {
+                        let new = u32::try_from(new).map_err(|_| "the file is too large for its chunk offsets")?;
+                        d[p..p + 4].copy_from_slice(&new.to_be_bytes());
+                    }
+                }
+            }
+            _ => {}
+        }
+        off += size;
+    }
+    Ok(())
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -274,4 +442,100 @@ mod tests {
         assert!(find_purchase_sinf(&path).unwrap().is_empty());
         std::fs::remove_dir_all(&dir).unwrap();
     }
+
+    fn boxes_in(p: &Path) -> Vec<String> {
+        let mut f = std::fs::File::open(p).unwrap();
+        let len = f.metadata().unwrap().len();
+        top_boxes(&mut f, len).unwrap().iter().map(|b| String::from_utf8_lossy(&b.typ).into_owned()).collect()
+    }
+
+    /// The decoded audio, the cover and the chapters, as ffmpeg sees them.
+    fn content(p: &Path) -> Vec<String> {
+        let run = |args: &[&str]| {
+            let o = Command::new("ffmpeg").args(["-v", "error", "-i"]).arg(p).args(args).output().unwrap();
+            assert!(o.status.success(), "{}", String::from_utf8_lossy(&o.stderr));
+            String::from_utf8_lossy(&o.stdout).into_owned()
+        };
+        vec![
+            run(&["-map", "0:a", "-f", "md5", "-"]),
+            run(&["-map", "0:v", "-c", "copy", "-f", "md5", "-"]),
+            run(&["-f", "ffmetadata", "-"]),
+        ]
+    }
+
+    /// Needs ffmpeg on the PATH; skipped otherwise.
+    #[test]
+    fn moves_moov_to_the_front() {
+        let dir = std::env::temp_dir().join(format!("tracksplitter-moov-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let cover = dir.join("cover.png");
+        image::RgbImage::from_fn(300, 300, |x, y| image::Rgb([x as u8, y as u8, 90])).save(&cover).unwrap();
+        let chapters = dir.join("chapters.txt");
+        std::fs::write(
+            &chapters,
+            ";FFMETADATA1\ntitle=Song\nartist=Band\n[CHAPTER]\nTIMEBASE=1/1000\nSTART=0\nEND=2000\ntitle=One\n\
+             [CHAPTER]\nTIMEBASE=1/1000\nSTART=2000\nEND=4000\ntitle=Two\n",
+        )
+        .unwrap();
+        let path = dir.join("t.m4a");
+        let made = Command::new("ffmpeg")
+            .args(["-v", "error", "-y", "-f", "lavfi", "-i", "sine=frequency=440:duration=4", "-i"])
+            .arg(&cover)
+            .arg("-i")
+            .arg(&chapters)
+            .args(["-map", "0:a", "-map", "1:v", "-map_metadata", "2", "-map_chapters", "2"])
+            .args(["-c:a", "aac", "-c:v", "copy", "-disposition:v", "attached_pic"])
+            .arg(&path)
+            .status()
+            .is_ok_and(|s| s.success());
+        if !made {
+            eprintln!("ffmpeg not available; skipping");
+            return;
+        }
+        assert!(moov_after_mdat(&path).unwrap(), "{:?}", boxes_in(&path));
+        let before = content(&path);
+        let size = std::fs::metadata(&path).unwrap().len();
+
+        assert!(move_moov_first(&path).unwrap());
+        let order = boxes_in(&path);
+        assert_eq!(&order[..2], ["ftyp", "moov"], "{order:?}");
+        assert!(!moov_after_mdat(&path).unwrap());
+        assert_eq!(content(&path), before, "audio, cover and chapters are unchanged");
+        assert_eq!(std::fs::metadata(&path).unwrap().len(), size);
+        assert!(before[2].contains("title=Two") && before[2].contains("artist=Band"), "{}", before[2]);
+
+        assert!(!move_moov_first(&path).unwrap(), "already first");
+        assert!(std::fs::read_dir(&dir).unwrap().all(|e| !e.unwrap().file_name().to_string_lossy().contains("tmp")));
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn moves_32_and_64_bit_chunk_offsets() {
+        fn boxed(typ: &[u8; 4], body: &[u8]) -> Vec<u8> {
+            let mut b = ((body.len() + 8) as u32).to_be_bytes().to_vec();
+            b.extend_from_slice(typ);
+            b.extend_from_slice(body);
+            b
+        }
+        let mut stco = vec![0, 0, 0, 0, 0, 0, 0, 2];
+        stco.extend([100u32, 200].iter().flat_map(|n| n.to_be_bytes()));
+        let mut co64 = vec![0, 0, 0, 0, 0, 0, 0, 1];
+        co64.extend(300u64.to_be_bytes());
+        let stbl = [boxed(b"stco", &stco), boxed(b"co64", &co64)].concat();
+        let trak = boxed(b"trak", &boxed(b"mdia", &boxed(b"minf", &boxed(b"stbl", &stbl))));
+        let mut moov = boxed(b"moov", &trak);
+        let end = moov.len();
+        fix_offsets(&mut moov, 0, end, &|x| Some(x + 1000)).unwrap();
+        let num = |at: usize, w: usize| moov[at..at + w].iter().fold(0u64, |a, b| (a << 8) | *b as u64);
+        // moov, trak, mdia, minf, stbl headers, then stco's header and fields.
+        let stco_entries = 8 * 5 + 8 + 8;
+        assert_eq!((num(stco_entries, 4), num(stco_entries + 4, 4)), (1100, 1200));
+        // After stco's two entries, co64's header and fields.
+        let co64_entries = stco_entries + 2 * 4 + 8 + 8;
+        assert_eq!(num(co64_entries, 8), 1300);
+
+        assert!(fix_offsets(&mut moov, 0, end, &|x| Some(x + u32::MAX as u64)).unwrap_err().contains("too large"));
+        assert!(fix_offsets(&mut moov, 0, end, &|_| None).unwrap_err().contains("outside"));
+    }
+
 }

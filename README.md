@@ -109,6 +109,10 @@ Splitting is the other way round: it looks up online unless given
 - `-n` shows what would change without writing anything.
 - `--lookup` also looks albums up online; `--refresh-lookup` (which needs
   `--lookup`) ignores what's cached.
+- In .m4a files, the `moov` box (the index of the audio, and the tags) is
+  moved in front of the audio if it comes after it, as ffmpeg's
+  `-movflags +faststart` does, so players can start without reading the
+  whole file. Tracks made by splitting already have it in front.
 - Each file's audio is decoded with ffmpeg to check it isn't damaged or
   copy-protected, and has no [dropouts](#dropouts). Files that fail are
   flagged in the summary with ffmpeg's error. `--no-decode-check` skips this,

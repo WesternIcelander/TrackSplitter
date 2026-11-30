@@ -545,6 +545,14 @@ fn run(mut cli: SplitArgs) -> Result<(), String> {
                 attention.push(format!("{e}; ARTISTS not saved"));
             }
         }
+        // ffmpeg writes moov first (+faststart) and the tag writers keep it
+        // there; this makes sure.
+        if matches!(cli.format, Format::M4a) {
+            if let Err(e) = m4a::move_moov_first(&out_path) {
+                err!("[{num}] warning: {e}");
+                attention.push(e);
+            }
+        }
         // The recording is checked rather than the finished track: lossy
         // encoders smear a dropout's edges, which makes it harder to find.
         if !cli.no_dropout_check {

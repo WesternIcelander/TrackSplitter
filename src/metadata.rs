@@ -202,6 +202,8 @@ struct FileInfo {
     purchase_tags: Vec<&'static str>,
     /// Purchaser info in the audio track's pinf/sinf box.
     purchase_sinf: bool,
+    /// .m4a: `moov` comes after the audio, to be moved to the front.
+    moov_last: bool,
     text: HashMap<&'static str, String>,
     track: (Option<u32>, Option<u32>),
     disc: (Option<u32>, Option<u32>),
@@ -598,6 +600,10 @@ pub fn run(mut args: MetadataArgs) -> Result<(), String> {
             }
             what.push(format!("removed {}", removed.join(", ")));
         }
+        if info.moov_last {
+            // Players can start without reading to the end of the file.
+            what.push("moov moved to the front".into());
+        }
         let copying = src != dest;
         let verb = if no_writes { "would change:" } else { "changed:" };
         let shown = if copying { format!("{} -> {}", src.display(), dest.display()) } else { label.clone() };
@@ -680,10 +686,16 @@ pub fn run(mut args: MetadataArgs) -> Result<(), String> {
             report.unchanged += 1;
         } else {
             let strip_tags: &[&str] = if strip { &info.purchase_tags } else { &[] };
-            let mut result = write_tags(dest, &ext, &changes, cover_bytes.as_deref(), strip_tags);
+            let mut result = Ok(());
+            if !changes.is_empty() || cover_bytes.is_some() || !strip_tags.is_empty() {
+                result = write_tags(dest, &ext, &changes, cover_bytes.as_deref(), strip_tags);
+            }
             if result.is_ok() && strip && info.purchase_sinf {
                 // Located again: writing tags can move the metadata.
                 result = crate::m4a::find_purchase_sinf(dest).and_then(|b| crate::m4a::blank_boxes(dest, &b));
+            }
+            if result.is_ok() && info.moov_last {
+                result = crate::m4a::move_moov_first(dest).map(drop);
             }
             if let Err(e) = result {
                 set_error(&mut records, e.clone());
@@ -1562,6 +1574,7 @@ fn read_info(path: &Path, ext: &str) -> Result<FileInfo, String> {
             }
         }
         info.purchase_sinf = !crate::m4a::find_purchase_sinf(path)?.is_empty();
+        info.moov_last = crate::m4a::moov_after_mdat(path)?;
     }
     Ok(info)
 }
@@ -2240,6 +2253,36 @@ mod tests {
         let after = read_info(&path, "m4a").unwrap();
         assert_eq!(after.track, (None, None), "nothing from the cached album");
         assert_eq!(after.text.get("genre").map(String::as_str), Some("Pop"), "the given tags are still written");
+        crate::set_json_output(false);
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn moves_moov_to_the_front() {
+        let dir = temp_dir("moov");
+        let path = dir.join("a.m4a");
+        // Without +faststart, ffmpeg writes moov after the audio.
+        if !ffmpeg(&["-metadata", "title=Song"], &path) {
+            eprintln!("ffmpeg not available; skipping");
+            return;
+        }
+        let file = path.to_str().unwrap();
+        let info = read_info(&path, "m4a").unwrap();
+        assert!(info.moov_last);
+        let before = std::fs::read(&path).unwrap();
+        let run_with = |extra: &[&str]| run(args(&[&["--no-lookup", "--no-decode-check"][..], extra, &[file]].concat()));
+
+        run_with(&["--json"]).unwrap();
+        assert_eq!(std::fs::read(&path).unwrap(), before, "--json alone only reads");
+
+        run_with(&["--in-place"]).unwrap();
+        let after = read_info(&path, "m4a").unwrap();
+        assert!(!after.moov_last, "moved even with no tags to add");
+        assert_eq!(after.title, "Song");
+        assert!(decodes(&path));
+        let moved = std::fs::read(&path).unwrap();
+        run_with(&["--in-place"]).unwrap();
+        assert_eq!(std::fs::read(&path).unwrap(), moved, "nothing left to do");
         crate::set_json_output(false);
         std::fs::remove_dir_all(&dir).unwrap();
     }

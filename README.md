@@ -62,10 +62,15 @@ tracksplitter metadata --lookup --artist <artist> --title <title> [--limit <n>]
 tracksplitter metadata <files...> --in-place --genre Pop --track-total "" --artwork cover.jpg
 ```
 
-`metadata` only uses what's already in the cache unless `--lookup` is given;
-then it also looks albums up online. (`--no-lookup`, the default, is still
-accepted. Splitting is the other way round: it looks up online unless given
-`--no-lookup`.)
+`metadata` identifies albums from what's already in the cache, without going
+online, unless told otherwise:
+
+- `--lookup` also looks albums up online.
+- `--no-lookup` doesn't identify albums at all, not even from the cache: only
+  the files' own tags and the tags given on the command line are used.
+
+Splitting is the other way round: it looks up online unless given
+`--no-lookup`.
 
 - `-o <folder>` writes updated copies, keeping the folder structure.
   `--in-place` edits the files themselves. With files, one of the two is
@@ -96,8 +101,7 @@ accepted. Splitting is the other way round: it looks up online unless given
   [Tracks without an album](#tracks-without-an-album).
 - `--artwork <image>` gives the album's cover. It identifies the album the
   same way a file's embedded cover does. Without files, the JSON gives it as
-  the track's artwork when the album's cover isn't in the cache, such as with
-  without `--lookup`. With files, it replaces each file's cover (not with
+  the track's artwork when the album's cover isn't in the cache. With files, it replaces each file's cover (not with
   `--lookup`). It's embedded exactly as given, without scaling
   (`--artwork-max-size` doesn't apply), so give it at the size you want. The
   image is never copied into the cache.
@@ -152,7 +156,8 @@ track of that title by that artist, as [JSON](#json-output):
   its artists matches. Each album is listed once, iTunes first, up to
   `--limit` albums (10 by default).
 - The search is cached for 30 days, so asking again costs nothing.
-  Without `--lookup`, only what's cached from an earlier search is listed.
+  Without `--lookup`, only what's cached from an earlier search is listed;
+  `--no-lookup` can't be used, since there would be nothing to list.
 - Other tags given (such as `--genre`) replace each listed album's, as for a
   track looked up with `--album`; the title and artists stay as each album
   has them, to tell them apart. `--artwork` replaces each album's cover

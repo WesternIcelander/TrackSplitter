@@ -53,12 +53,13 @@ pub struct MetadataArgs {
     #[arg(long)]
     json: bool,
 
-    /// Look up albums online (iTunes, Deezer, MusicBrainz, Spotify). By
-    /// default only the cache is used.
+    /// Look up albums online (iTunes, Deezer, MusicBrainz, Spotify) as well
+    /// as in the cache. By default only the cache is used.
     #[arg(long, overrides_with = "no_lookup")]
     lookup: bool,
 
-    /// Use only the cache, not online lookup (the default)
+    /// Don't identify albums at all, not even from the cache: only the
+    /// files' own tags and the tags given are used
     #[arg(long, overrides_with = "lookup")]
     no_lookup: bool,
 
@@ -369,8 +370,12 @@ impl MetadataArgs {
 }
 
 /// The fetcher for lookups; without online lookup, one that only reads the
-/// cache.
-fn open_fetcher(common: &Common, report: &mut Report) -> Option<Fetcher> {
+/// cache; none with --no-lookup.
+fn open_fetcher(args: &MetadataArgs, report: &mut Report) -> Option<Fetcher> {
+    if args.no_lookup {
+        return None;
+    }
+    let common = &args.common;
     match make_fetcher(common, report) {
         Some(f) => Some(f),
         None if common.no_lookup => common
@@ -432,7 +437,7 @@ pub fn run(mut args: MetadataArgs) -> Result<(), String> {
 
     // Without online lookup (or in a dry run), the cache is still used.
     let offline = common.no_lookup || common.dry_run;
-    let mut fetcher = open_fetcher(common, &mut report);
+    let mut fetcher = open_fetcher(&args, &mut report);
     let mut records: Vec<TrackJson> = Vec::new();
     let cache_dir = common.cache_dir.clone().or_else(Cache::default_dir);
     let mut scaler = Scaler::new(
@@ -884,7 +889,7 @@ fn known_record(args: &MetadataArgs, given: &Given) -> Result<(TrackJson, Vec<St
     };
     let mut report = Report::default();
     let offline = common.no_lookup || common.dry_run;
-    let mut fetcher = open_fetcher(common, &mut report);
+    let mut fetcher = open_fetcher(args, &mut report);
 
     let mut warnings = Vec::new();
     let resolved = fetcher
@@ -952,7 +957,12 @@ fn search_records(args: &MetadataArgs, given: &Given) -> Result<(Vec<TrackJson>,
     };
     let common = &args.common;
     let mut report = Report::default();
-    let Some(mut fetcher) = open_fetcher(common, &mut report) else {
+    if args.no_lookup {
+        return Err("without --album, the albums with the track are listed from the cache or online, which \
+                    --no-lookup skips"
+            .into());
+    }
+    let Some(mut fetcher) = open_fetcher(args, &mut report) else {
         return Ok((Vec::new(), report.notices));
     };
     let matches = if common.no_lookup || common.dry_run {
@@ -2008,7 +2018,7 @@ mod tests {
         let dir = temp_dir("known");
         cache_with_album(&dir);
         let cache_dir = dir.to_str().unwrap();
-        let a = args(&["--no-lookup", "--cache-dir", cache_dir, "--artist", "Artist", "--album", "Album", "--title", "Song"]);
+        let a = args(&["--cache-dir", cache_dir, "--artist", "Artist", "--album", "Album", "--title", "Song"]);
         let (r, notices) = known_record(&a, &a.given().unwrap()).unwrap();
         assert!(notices.is_empty(), "{notices:?}");
         let tags = r.tags.unwrap();
@@ -2025,11 +2035,16 @@ mod tests {
         assert!(r.album.is_some() && r.artwork.is_none(), "an empty --artwork leaves out the cover");
         assert_eq!(r.tags.unwrap().genre, None, "and an empty tag the cached value");
 
-        let a = args(&["--no-lookup", "--cache-dir", cache_dir, "--artist", "Nobody", "--album", "Nothing", "--title", "Song"]);
+        let a = args(&["--cache-dir", cache_dir, "--artist", "Nobody", "--album", "Nothing", "--title", "Song"]);
         let (r, _) = known_record(&a, &a.given().unwrap()).unwrap();
         assert!(r.album.is_none() && r.artwork.is_none());
         assert!(r.warnings[0].starts_with("album not identified"), "{:?}", r.warnings);
         assert_eq!(r.tags.unwrap().title.as_deref(), Some("Song"));
+
+        let a = args(&["--no-lookup", "--cache-dir", cache_dir, "--artist", "Artist", "--album", "Album", "--title", "Song"]);
+        let (r, _) = known_record(&a, &a.given().unwrap()).unwrap();
+        assert!(r.album.is_none() && r.warnings.is_empty(), "--no-lookup doesn't read the cache");
+        assert_eq!(r.tags.unwrap().track, None);
         std::fs::remove_dir_all(&dir).unwrap();
     }
 
@@ -2071,7 +2086,7 @@ mod tests {
 
         let look_up = |art: &Path, artist: &str| {
             let a = args(&[
-                "--no-lookup", "--cache-dir", cache_dir.to_str().unwrap(), "--artist", artist, "--album", "Album",
+                "--cache-dir", cache_dir.to_str().unwrap(), "--artist", artist, "--album", "Album",
                 "--title", "Song", "--artwork", art.to_str().unwrap(),
             ]);
             known_record(&a, &a.given().unwrap()).unwrap().0
@@ -2131,7 +2146,7 @@ mod tests {
         let dir = temp_dir("search");
         let cache_dir = dir.to_str().unwrap();
         let search = |extra: &[&str]| {
-            let base = ["--no-lookup", "--cache-dir", cache_dir, "--artist", "K'naan", "--title", "Wavin' Flag"];
+            let base = ["--cache-dir", cache_dir, "--artist", "K'naan", "--title", "Wavin' Flag"];
             let a = args(&[&base[..], extra].concat());
             search_records(&a, &a.given().unwrap())
         };
@@ -2173,7 +2188,8 @@ mod tests {
         assert_eq!((tags(1).disc, tags(1).disc_total), (Some(1), Some(2)));
 
         assert!(search(&["--artwork", "missing.png"]).unwrap_err().contains("cannot read"));
-        let no_title = args(&["--no-lookup", "--cache-dir", cache_dir, "--artist", "K'naan"]);
+        assert!(search(&["--no-lookup"]).unwrap_err().contains("--no-lookup skips"));
+        let no_title = args(&["--cache-dir", cache_dir, "--artist", "K'naan"]);
         assert!(search_records(&no_title, &no_title.given().unwrap()).unwrap_err().contains("--title"));
         let (records, _) = search(&["--genre", "Pop", "--track", ""]).unwrap();
         let tags = records[0].tags.as_ref().unwrap();
@@ -2206,7 +2222,7 @@ mod tests {
         cache_with_album(&cache);
         let before = std::fs::read(&path).unwrap();
         let file = path.to_str().unwrap();
-        let common = ["--no-lookup", "--no-decode-check", "--cache-dir", cache.to_str().unwrap()];
+        let common = ["--no-decode-check", "--cache-dir", cache.to_str().unwrap()];
         let run_with = |extra: &[&str]| run(args(&[&common[..], extra, &[file]].concat()));
         run_with(&["--json", "--title", "Song"]).unwrap();
         assert_eq!(std::fs::read(&path).unwrap(), before, "--json alone only reads");
@@ -2215,6 +2231,15 @@ mod tests {
         run_with(&["--in-place", "--no-artwork", "--title", "Song"]).unwrap();
         let after = read_info(&path, "m4a").unwrap();
         assert_eq!((after.title.as_str(), after.track), ("Song", (Some(2), Some(2))), "found by the given title");
+
+        // --no-lookup doesn't use the cache either.
+        let path = dir.join("b.m4a");
+        ffmpeg(&["-metadata", "title=Song", "-metadata", "artist=Artist", "-metadata", "album=Album"], &path);
+        let file = path.to_str().unwrap();
+        run(args(&[&common[..], &["--no-lookup", "--in-place", "--no-artwork", "--genre", "Pop", file]].concat())).unwrap();
+        let after = read_info(&path, "m4a").unwrap();
+        assert_eq!(after.track, (None, None), "nothing from the cached album");
+        assert_eq!(after.text.get("genre").map(String::as_str), Some("Pop"), "the given tags are still written");
         crate::set_json_output(false);
         std::fs::remove_dir_all(&dir).unwrap();
     }

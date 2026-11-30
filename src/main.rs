@@ -5,21 +5,27 @@
 /// Like println!/eprintln!, but a failed write is ignored. If whatever reads
 /// the output stops early (e.g. `| head`), the run still finishes its work
 /// instead of stopping partway through a file. With JSON output on, `out!`
-/// writes to stderr, keeping stdout for the JSON.
+/// writes to stderr, keeping stdout for the JSON. Lines from both macros also
+/// go to the log file, if one is open (see `open_log`).
 macro_rules! out {
+    () => { out!("") };
     ($($t:tt)*) => {{
         use std::io::Write as _;
+        let line = format!($($t)*);
         if $crate::json_output() {
-            let _ = writeln!(std::io::stderr(), $($t)*);
+            let _ = writeln!(std::io::stderr(), "{line}");
         } else {
-            let _ = writeln!(std::io::stdout(), $($t)*);
+            let _ = writeln!(std::io::stdout(), "{line}");
         }
+        $crate::log_line(&line);
     }};
 }
 macro_rules! err {
     ($($t:tt)*) => {{
         use std::io::Write as _;
-        let _ = writeln!(std::io::stderr(), $($t)*);
+        let line = format!($($t)*);
+        let _ = writeln!(std::io::stderr(), "{line}");
+        $crate::log_line(&line);
     }};
 }
 
@@ -268,6 +274,36 @@ pub(crate) fn set_json_output(on: bool) {
     JSON_OUTPUT.store(on, std::sync::atomic::Ordering::Relaxed);
 }
 
+/// Where `out!` copies its lines, if anywhere.
+static LOG: std::sync::Mutex<Option<std::fs::File>> = std::sync::Mutex::new(None);
+
+/// Copy everything `out!` and `err!` print into `path` from now on. Runs are added to
+/// the end, each under a line with its time and command line, so a later run
+/// that skips existing tracks doesn't lose what an earlier one found.
+fn open_log(path: &Path) -> Result<(), String> {
+    use std::io::Write as _;
+    let mut file = std::fs::OpenOptions::new()
+        .create(true)
+        .append(true)
+        .open(path)
+        .map_err(|e| format!("cannot open {}: {e}", path.display()))?;
+    let args: Vec<String> = std::env::args_os().map(|a| a.to_string_lossy().into_owned()).collect();
+    let separator = if file.metadata().is_ok_and(|m| m.len() > 0) { "\n" } else { "" };
+    let header = format!("{separator}=== {} UTC: {}", utc_time(cache::now()), shell_join(&args));
+    writeln!(file, "{header}").map_err(|e| format!("cannot write {}: {e}", path.display()))?;
+    *LOG.lock().unwrap_or_else(|e| e.into_inner()) = Some(file);
+    Ok(())
+}
+
+/// Add a line to the log, if one is open. A failed write is ignored, like a
+/// failed write to stdout.
+pub(crate) fn log_line(line: &str) {
+    use std::io::Write as _;
+    if let Some(file) = LOG.lock().unwrap_or_else(|e| e.into_inner()).as_mut() {
+        let _ = writeln!(file, "{line}");
+    }
+}
+
 fn main() -> ExitCode {
     let cli = Cli::parse();
     let result = match cli.command {
@@ -378,6 +414,9 @@ fn run(mut cli: SplitArgs) -> Result<(), String> {
     if !cli.common.dry_run {
         std::fs::create_dir_all(&out_dir)
             .map_err(|e| format!("cannot create {}: {e}", out_dir.display()))?;
+        if let Err(e) = open_log(&out_dir.join("_log.txt")) {
+            err!("warning: {e}");
+        }
     }
 
     let mut report = Report::default();
@@ -523,11 +562,17 @@ fn run(mut cli: SplitArgs) -> Result<(), String> {
             continue;
         }
 
-        let status = Command::new(&cli.ffmpeg)
+        // ffmpeg's errors are passed on through err!, so they're logged too.
+        let ran = Command::new(&cli.ffmpeg)
             .args(&args)
             .stdin(Stdio::null())
-            .status()
+            .stderr(Stdio::piped())
+            .output()
             .map_err(|e| format!("failed to run {}: {e} (is ffmpeg installed?)", cli.ffmpeg.display()))?;
+        for line in String::from_utf8_lossy(&ran.stderr).lines() {
+            err!("{line}");
+        }
+        let status = ran.status;
         if !status.success() {
             err!("[{num}] ffmpeg failed ({status})");
             report.fail(num, &label, format!("ffmpeg failed ({status})"));

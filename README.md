@@ -26,6 +26,11 @@ tracksplitter "2026-11-15 21-39-57.media.json"
 Output goes to `<name>.tracks/` next to the JSON file. The `video` and `artwork`
 paths in the JSON are read relative to the JSON file.
 
+Everything printed, the summary, warnings and ffmpeg's errors included, is
+also written to `_log.txt` in the output directory. Each run is added to the
+end under a line with its time (UTC) and command line, so a later run that
+skips existing tracks keeps what an earlier one found. `-n` writes no log.
+
 | Option | Description |
 |---|---|
 | `-o, --output <DIR>` | Output directory |

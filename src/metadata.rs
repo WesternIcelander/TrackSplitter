@@ -14,7 +14,7 @@
 //! Tags are edited with lofty without re-encoding. For .m4a and .mp3 the
 //! format's own tag is split into what lofty understands and everything else,
 //! edited, and merged back, so atoms and frames lofty doesn't know (Apple's
-//! IDs, purchase info, ...) are kept as they were.
+//! IDs, ...) are kept as they were.
 
 use crate::artwork::Scaler;
 use crate::cache::{self, checksum, AlbumInfo, Cache};
@@ -140,8 +140,9 @@ pub struct MetadataArgs {
     #[arg(long)]
     overwrite_tags: bool,
 
-    /// Keep the purchaser's Apple ID email and name in .m4a files. By default
-    /// they're removed: the apID and ownr tags, and the purchase-info box
+    /// Keep the purchase info in .m4a files. By default it's removed: the
+    /// apID (Apple ID email), ownr (account name), purd (purchase date), sfID
+    /// (store country) and akID (account type) tags, and the purchase-info box
     /// (pinf or sinf) iTunes Store purchases keep in the audio track, which
     /// holds the buyer's name and account ID.
     #[arg(long)]
@@ -163,8 +164,15 @@ pub struct MetadataArgs {
 
 const EXTENSIONS: [&str; 5] = ["m4a", "m4b", "mp4", "mp3", "flac"];
 
-/// .m4a tags holding the purchaser's Apple ID email (apID) and name (ownr).
-const PURCHASE_TAGS: [&str; 2] = ["apID", "ownr"];
+/// .m4a tags about the purchase and the buyer's account, and what the
+/// summary calls them.
+const PURCHASE_TAGS: [(&str, &str); 5] = [
+    ("apID", "Apple ID email"),
+    ("ownr", "account name"),
+    ("purd", "purchase date"),
+    ("sfID", "store country"),
+    ("akID", "account type"),
+];
 
 /// Text tags the metadata command can fill in, by the key `build_tags` uses.
 fn item_key(key: &str) -> Option<ItemKey> {
@@ -198,7 +206,7 @@ struct FileInfo {
     cover: Option<Vec<u8>>,
     apple_album_id: Option<u64>,
     apple_track_id: Option<u64>,
-    /// Purchaser tags present (apID, ownr).
+    /// Purchase tags present (see `PURCHASE_TAGS`).
     purchase_tags: Vec<&'static str>,
     /// Purchaser info in the audio track's pinf/sinf box.
     purchase_sinf: bool,
@@ -588,13 +596,11 @@ pub fn run(mut args: MetadataArgs) -> Result<(), String> {
             }
         }
         if strip {
-            let mut removed = Vec::new();
-            if info.purchase_tags.contains(&"apID") {
-                removed.push("Apple ID email");
-            }
-            if info.purchase_tags.contains(&"ownr") {
-                removed.push("account name");
-            }
+            let mut removed: Vec<&str> = PURCHASE_TAGS
+                .iter()
+                .filter(|(tag, _)| info.purchase_tags.contains(tag))
+                .map(|(_, name)| *name)
+                .collect();
             if info.purchase_sinf {
                 removed.push("purchase info with the buyer's name and account ID");
             }
@@ -690,12 +696,10 @@ pub fn run(mut args: MetadataArgs) -> Result<(), String> {
             if !changes.is_empty() || cover_bytes.is_some() || !strip_tags.is_empty() {
                 result = write_tags(dest, &ext, &changes, cover_bytes.as_deref(), strip_tags);
             }
-            if result.is_ok() && strip && info.purchase_sinf {
-                // Located again: writing tags can move the metadata.
-                result = crate::m4a::find_purchase_sinf(dest).and_then(|b| crate::m4a::blank_boxes(dest, &b));
-            }
-            if result.is_ok() && info.moov_last {
-                result = crate::m4a::move_moov_first(dest).map(drop);
+            // Removes the purchase-info box and puts moov first, in one rewrite.
+            let strip_box = strip && info.purchase_sinf;
+            if result.is_ok() && (strip_box || info.moov_last) {
+                result = crate::m4a::rewrite_moov(dest, strip_box).map(drop);
             }
             if let Err(e) = result {
                 set_error(&mut records, e.clone());
@@ -1567,7 +1571,7 @@ fn read_info(path: &Path, ext: &str) -> Result<FileInfo, String> {
         };
         info.apple_album_id = id(b"plID");
         info.apple_track_id = id(b"cnID");
-        for tag in PURCHASE_TAGS {
+        for (tag, _) in PURCHASE_TAGS {
             let fourcc: [u8; 4] = tag.as_bytes().try_into().expect("4-byte atom name");
             if mp4.ilst().is_some_and(|i| i.get(&AtomIdent::Fourcc(fourcc)).is_some()) {
                 info.purchase_tags.push(tag);
@@ -2409,7 +2413,9 @@ mod tests {
     }
 
     /// Old iTunes Plus purchases carry the buyer's email in an apID tag and
-    /// the account name in ownr. Needs ffmpeg on the PATH; skipped otherwise.
+    /// the account name in ownr; purchases also have the purchase date
+    /// (purd), store (sfID) and account type (akID). Needs ffmpeg on the
+    /// PATH; skipped otherwise.
     #[test]
     fn removes_apple_id_email_and_name_tags() {
         let dir = std::env::temp_dir().join(format!("tracksplitter-apid-{}", std::process::id()));
@@ -2422,11 +2428,14 @@ mod tests {
         let mut t = mp4ameta::Tag::read_from_path(&path).unwrap();
         t.set_data(mp4ameta::Fourcc(*b"apID"), mp4ameta::Data::Utf8("buyer@example.com".into()));
         t.set_data(mp4ameta::Fourcc(*b"ownr"), mp4ameta::Data::Utf8("Jane Buyer".into()));
+        t.set_data(mp4ameta::Fourcc(*b"purd"), mp4ameta::Data::Utf8("2021-03-29 12:34:56".into()));
+        t.set_data(mp4ameta::Fourcc(*b"sfID"), mp4ameta::Data::BeSigned(143455u32.to_be_bytes().to_vec()));
+        t.set_data(mp4ameta::Fourcc(*b"akID"), mp4ameta::Data::BeSigned(vec![1]));
         t.set_data(mp4ameta::Fourcc(*b"cnID"), mp4ameta::Data::BeSigned(426878348u32.to_be_bytes().to_vec()));
         t.write_to_path(&path).unwrap();
 
         let before = read_info(&path, "m4a").unwrap();
-        assert_eq!(before.purchase_tags, vec!["apID", "ownr"]);
+        assert_eq!(before.purchase_tags, vec!["apID", "ownr", "purd", "sfID", "akID"]);
 
         write_tags(&path, "m4a", &[], None, &before.purchase_tags).unwrap();
 
@@ -2435,6 +2444,10 @@ mod tests {
         let bytes = std::fs::read(&path).unwrap();
         assert!(!bytes.windows(17).any(|w| w == b"buyer@example.com"), "email is gone from the file");
         assert!(!bytes.windows(10).any(|w| w == b"Jane Buyer"), "name is gone from the file");
+        assert!(!bytes.windows(19).any(|w| w == b"2021-03-29 12:34:56"), "purchase date is gone from the file");
+        for tag in [b"purd", b"sfID", b"akID"] {
+            assert!(!bytes.windows(4).any(|w| w == tag), "{} is gone", String::from_utf8_lossy(tag));
+        }
         assert_eq!(after.apple_track_id, Some(426878348), "Apple's track ID is kept");
         assert_eq!((after.title.as_str(), after.artist.as_str()), ("Song", "Band"));
         assert!(decodes(&path));

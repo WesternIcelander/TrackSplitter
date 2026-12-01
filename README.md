@@ -138,16 +138,18 @@ TrackSplitter doesn't know about, such as Apple's IDs, are kept.
 Files bought from the iTunes Store can identify the buyer. `metadata` removes
 this from .m4a files by default (`--keep-purchase-info` keeps it):
 
-- the `apID` (Apple ID email) and `ownr` (account name) tags
+- the `apID` (Apple ID email), `ownr` (account name), `purd` (purchase date),
+  `sfID` (store country) and `akID` (account type) tags
 - the purchase-info box in the audio track (`pinf`, or `sinf` in older iTunes
   Plus purchases), which holds the buyer's name and an account ID. It's
-  replaced by empty padding of the same size, so nothing else in the file
-  moves. Copy-protected files need this box to play and are left alone: the
-  box is only removed after ffmpeg has decoded the audio without errors, even
-  with `--no-decode-check`. Files that fail that check are flagged in the
+  removed and the file is rewritten with the audio's offsets fixed, as when
+  `moov` is moved to the front, so nothing shows a box was there.
+  Copy-protected files need this box to play and are left alone: the box is
+  only removed after ffmpeg has decoded the audio without errors, even with
+  `--no-decode-check`. Files that fail that check are flagged in the
   summary.
 
-Apple's catalog IDs (`cnID`, `plID`, `atID`) and the purchase date are kept.
+Apple's catalog IDs (`cnID`, `plID`, `atID`) are kept.
 
 ### Tracks without an album
 
